@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import unicodedata
 from dataclasses import dataclass
 
@@ -33,17 +34,33 @@ class TerminalModel:
         self._stream = pyte.Stream(self._screen)
         self._lock = threading.Lock()
         self.version = 0  # 每次收到新数据 +1，UI 侧据此判断是否需要重绘
+        # 最近一次收到子进程输出的时刻（单调时钟）。播放器正常时每帧都有输出，
+        # 该时间戳长时间不更新即说明读线程挂死/输出链死锁，UI 侧据此自愈重启。
+        self.last_feed_ts = time.monotonic()
 
     def feed(self, data: str) -> None:
         with self._lock:
             self._stream.feed(data)
             self.version += 1
+            self.last_feed_ts = time.monotonic()
 
     def clear(self) -> None:
         """清屏（子进程重启时调用，避免旧画面残留）。"""
         with self._lock:
             self._screen.reset()
             self.version += 1
+            self.last_feed_ts = time.monotonic()
+
+    def resize(self, rows: int, cols: int) -> None:
+        """调整虚拟终端网格（attach 模式随播放器控制台尺寸变化）。"""
+        with self._lock:
+            if cols == self.cols and rows == self.rows:
+                return
+            self._screen.resize(rows, cols)  # pyte 顺序：lines, columns
+            self.cols = cols
+            self.rows = rows
+            self.version += 1
+            self.last_feed_ts = time.monotonic()
 
     def snapshot(self) -> list:
         """返回 rows×cols 的单元格矩阵，占位格为 None。"""

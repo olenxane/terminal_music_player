@@ -1,4 +1,4 @@
-"""任务栏托盘：锁定穿透开关（左键即切换）、背景透明度、置顶、重载播放器、退出。"""
+"""任务栏托盘：锁定穿透开关（左键即切换）、背景透明度、置顶、歌词壁纸、重载播放器、退出。"""
 from __future__ import annotations
 
 from PySide6.QtCore import QObject, Qt, Signal
@@ -28,11 +28,12 @@ def make_icon(size: int = 64) -> QIcon:
 class TrayController(QObject):
     quit_requested = Signal()
 
-    def __init__(self, window, host, cfg):
+    def __init__(self, window, host, cfg, wallpaper):
         super().__init__()
         self._window = window
         self._host = host
         self._cfg = cfg
+        self._wallpaper = wallpaper
 
         self._tray = QSystemTrayIcon(make_icon())
         self._tray.setToolTip("MP 渲染器 — 播放器运行中")
@@ -63,7 +64,7 @@ class TrayController(QObject):
         lay.setContentsMargins(10, 4, 10, 4)
         label = QLabel()
         self._slider = QSlider(Qt.Horizontal)
-        self._slider.setRange(5, 100)
+        self._slider.setRange(0, 100)
         self._slider.setValue(int(round(self._window._opacity * 100)))
         label.setText(f"{self._slider.value()}%")
         self._slider.valueChanged.connect(
@@ -82,6 +83,22 @@ class TrayController(QObject):
         self._act_top.toggled.connect(self._window.set_topmost)
         self._menu.addAction(self._act_top)
 
+        # 注意必须持有引用：无 parent 的 QAction 由 Python GC 管理，局部变量会被回收导致菜单丢项
+        self._act_visible = QAction("显示窗口", checkable=True)
+        self._act_visible.setChecked(self._window.isVisible())
+        self._act_visible.toggled.connect(self._toggle_visible)
+        self._menu.addAction(self._act_visible)
+
+        self._menu.addSeparator()
+
+        self._act_wallpaper = QAction("歌词壁纸", checkable=True)
+        self._act_wallpaper.triggered.connect(self._toggle_wallpaper)
+        self._menu.addAction(self._act_wallpaper)
+        self._act_wallpaper_panel = QAction("壁纸设置面板…")
+        self._act_wallpaper_panel.triggered.connect(self._open_wallpaper_panel)
+        self._menu.addAction(self._act_wallpaper_panel)
+        self._menu.aboutToShow.connect(self._sync_wallpaper)
+
         self._menu.addSeparator()
 
         # 注意必须持有引用：无 parent 的 QAction 由 Python GC 管理，局部变量会被回收导致菜单丢项
@@ -94,11 +111,29 @@ class TrayController(QObject):
         self._act_quit.triggered.connect(self.quit_requested.emit)
         self._menu.addAction(self._act_quit)
 
+    def _sync_wallpaper(self):
+        self._act_wallpaper.setChecked(self._wallpaper.running())
+
+    def _toggle_wallpaper(self, on: bool):
+        if on:
+            self._wallpaper.start()
+        else:
+            self._wallpaper.stop()
+
+    def _open_wallpaper_panel(self):
+        self._wallpaper.open_panel()
+
     def _sync_slider(self, v: float):
         val = int(round(v * 100))
         self._slider.blockSignals(True)
         self._slider.setValue(val)
         self._slider.blockSignals(False)
+
+    def _toggle_visible(self, v: bool):
+        if v:
+            self._window.show()
+        else:
+            self._window.hide()
 
     def _on_activated(self, reason):
         # 左键单击托盘图标 = 快速切换锁定穿透；右键 = 弹出菜单

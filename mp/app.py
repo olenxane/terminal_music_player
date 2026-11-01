@@ -1,9 +1,11 @@
 """主程序：命令行入口，事件循环整合播放/UI/输入"""
 from __future__ import annotations
 import argparse
+import faulthandler
 import os
 import random
 import sys
+import threading
 import time
 
 from rich.console import Console
@@ -21,9 +23,11 @@ from .keyinput import KeyReader
 from .setup_wizard import ensure_music_dirs
 from .stats import StatsTracker
 from .online_music import OnlineMusicManager, OnlineTrack
-from .metadata import write_track_tags
+from .metadata import write_track_tags, read_cover
 from .logging_utils import log_error, log_warning, log_exception
 from .lyrics import format_lrc_time
+from .lyrics_bridge import (LyricsBridge, b64 as _lyrics_b64,
+                            wic_safe_cover)
 
 MODE_CYCLE = ["sequential", "shuffle", "repeat_one", "repeat_all"]
 
@@ -163,6 +167,21 @@ class App:
         self._online_search_running = False
         self._online_search_result = None
         self._online_search_gen = 0
+        # 歌词壁纸 IPC 桥（渲染器读 snapshot/pos/line/heartbeat；崩了不影响播放）
+        self._seq = 0
+        self._last_bridge_state = None
+        self._last_bridge_pos = 0
+        self._last_bridge_pos_t = 0.0
+        self._last_bridge_line = -1
+        self._cover_fetch_track = None  # 在线封面缓存对应的 track
+        self._cover_fetch_bytes = None
+        port = int(self.cfg.raw.get("lyrics_rpc_port", 29717) or 29717)
+        self.lyrics_bridge = LyricsBridge(port, snapshot_provider=self._snapshot_msg)
+        if self.cfg.raw.get("lyrics_wallpaper_enabled", True):
+            self.lyrics_bridge.start()
+
+        # 卡死诊断看门狗心跳（run() 每帧刷新；超时即转储全线程栈到 log/）
+        self._heartbeat = time.monotonic()
         # B站平台状态
         self._online_song_list_title = "歌曲列表"
         self._bili_home_page = 1
@@ -217,6 +236,7 @@ class App:
         )
         self.player.load(path, eq_bands=self.cfg.equalizer.bands_db,
                          q_values=self.cfg.equalizer.q_values)
+        self._push_track()
 
     def _load_online_track(self, track: OnlineTrack):
         """加载在线歌曲：取直链（多线路）→ 逐线路流式播放 → 下载回退。
@@ -271,6 +291,100 @@ class App:
             filetype=filetype,
         )
         self.lyrics_data = self.online_mgr.get_lyrics(track)
+        self._push_track()
+
+    # ---------------- 歌词壁纸桥（渲染器 IPC） ----------------
+    def _snapshot_msg(self) -> dict:
+        """当前播放状态全量（新客户端连接/切歌时推）"""
+        t = self.current_track
+        lyrics = getattr(self.lyrics_data, "lines", None) or []
+        pos_ms = int(self.player.position_sec * 1000)
+        idx = -1
+        if self.lyrics_data is not None:
+            try:
+                idx = self.lyrics_data.find_index(pos_ms)
+            except Exception:
+                idx = -1
+        return {
+            "type": "snapshot",
+            "ts": int(time.time() * 1000),
+            "seq": self._seq,
+            "state": self.player.state.value,
+            "pos_ms": pos_ms,
+            "line_index": idx,
+            "track": {
+                "title": t.title if t else "",
+                "artist": t.artist if t else "",
+                "album": t.album if t else "",
+                "duration_ms": int((t.duration_sec if t else 0) * 1000),
+            },
+            "cover_b64": _lyrics_b64(self._cover_bytes()),
+            "lyrics": [[int(l.time_ms), l.text] for l in lyrics],
+        }
+
+    def _cover_bytes(self) -> bytes | None:
+        """本地曲目 mutagen 提取；在线曲目走封面 URL（缓存到 track 上）。"""
+        try:
+            if self._online_current is not None:
+                tr = self._online_current
+                if self._cover_fetch_track is not tr:
+                    self._cover_fetch_track = tr
+                    self._cover_fetch_bytes = None
+                    url = self.online_mgr.get_cover_url(tr)
+                    if url:
+                        import requests
+                        r = requests.get(url, timeout=10,
+                                         headers={"User-Agent": "Mozilla/5.0"})
+                        if r.ok and r.content:
+                            self._cover_fetch_bytes = \
+                                wic_safe_cover(r.content)
+                return self._cover_fetch_bytes
+            if self.current_track is not None and self.current_track.path:
+                return wic_safe_cover(read_cover(self.current_track.path))
+        except Exception:
+            pass
+        return None
+
+    def _push_track(self) -> None:
+        """切歌/加载完成：seq 递增并广播全量 snapshot。"""
+        self._seq += 1
+        self._last_bridge_state = None  # 强制下个 tick 重发 pos
+        self._last_bridge_line = -1
+        self.lyrics_bridge.broadcast(self._snapshot_msg())
+
+    def _bridge_tick(self, levels=None) -> None:
+        """UI 帧里低成本同步：状态变化/大位移立即推 pos，行变化推 line。
+
+        不逐帧发 pos——渲染器自己外推；只在播放态变化或 |Δpos|>0.8s
+        （seek）时发修正包，节拍精度交给客户端时钟。
+        """
+        if not self.lyrics_bridge:
+            return
+        try:
+            # 频谱逐帧推送；衰减到全零后停发，渲染端自行回落
+            if levels is not None and (self.player.state == PlayState.PLAYING
+                                       or float(max(levels, default=0)) > 0.01):
+                self.lyrics_bridge.broadcast_spectrum(levels)
+            st = self.player.state.value
+            pos_ms = int(self.player.position_sec * 1000)
+            if st != self._last_bridge_state or abs(pos_ms - self._last_bridge_pos) > 800:
+                self.lyrics_bridge.broadcast(
+                    {"type": "pos", "ts": int(time.time() * 1000),
+                     "state": st, "pos_ms": pos_ms}
+                )
+                self._last_bridge_state = st
+                self._last_bridge_pos = pos_ms
+            # 行变化（渲染端自算为主，这里只是可选的权威修正）
+            if self.lyrics_data is not None:
+                try:
+                    idx = self.lyrics_data.find_index(pos_ms)
+                except Exception:
+                    idx = -1
+                if idx != self._last_bridge_line:
+                    self._last_bridge_line = idx
+                    self.lyrics_bridge.broadcast({"type": "line", "line_index": idx})
+        except Exception:
+            pass
 
     def _download_to_temp(self, url: str, headers: dict | None = None) -> str:
         """下载URL到临时文件（headers：B站直链必须带 Referer/UA）"""
@@ -1527,6 +1641,32 @@ class App:
         return "+".join(parts)
 
     # ---------------- 主循环 ----------------
+    def _freeze_watchdog(self):
+        """卡死诊断看门狗：UI 主线程心跳超时即转储全部线程栈到 log/freeze_*.txt。
+
+        卡死瞬间的线程栈是定位阻塞点的直接证据（阻塞在写终端/网络/锁/磁盘
+        一目了然）。阈值 8 秒远大于正常帧耗时；同一卡死事件每 60 秒至多转储
+        一次，避免刷盘。
+        """
+        log_dir = os.path.join(os.path.dirname(self.cfg.path), "log")
+        last_dump = 0.0
+        while True:
+            time.sleep(2.0)
+            now = time.monotonic()
+            idle = now - self._heartbeat
+            if idle < 8.0 or now - last_dump < 60.0:
+                continue
+            last_dump = now
+            try:
+                os.makedirs(log_dir, exist_ok=True)
+                path = os.path.join(log_dir,
+                                    f"freeze_{time.strftime('%Y%m%d_%H%M%S')}.txt")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(f"UI 线程 {idle:.0f} 秒无心跳，当前各线程栈：\n")
+                    faulthandler.dump_traceback(file=f, all_threads=True)
+            except Exception:
+                pass
+
     def handle_key(self, key: str):
         if key is None:
             return
@@ -1576,17 +1716,99 @@ class App:
         elif key == kb.dir_setup and self._online_current is None:
             self.rerun_dir_setup()
 
+    # ---------- 托盘 / TUI 镜像（仅 Windows） ----------
+
+    def _start_extras(self) -> None:
+        """起 TUI 镜像 + 系统托盘；任何失败都不影响播放。"""
+        self._mirror = None
+        self._mirror_file = None
+        self._tray = None
+        if os.name != "nt":
+            return
+        try:
+            from .ui_mirror import MirrorWriter, UiMirror
+            port = int(self.cfg.raw.get("ui_mirror_port", 29718) or 29718)
+            self._mirror = UiMirror(port)
+            self._mirror.start()
+            # console 输出 → 真终端 + 镜像双写（rich 每次 print 都会 flush）
+            self._mirror_file = MirrorWriter(self.console.file, self._mirror)
+            self.console.file = self._mirror_file
+        except Exception:
+            log_exception("TUI 镜像启动失败")
+            self._mirror = None
+            self._mirror_file = None
+        try:
+            from .tray import TrayController
+            self._tray = TrayController(self.cfg.raw.get("tray", {}),
+                                        on_quit=self._request_quit)
+            self._tray.start()
+        except Exception:
+            log_exception("系统托盘启动失败")
+            self._tray = None
+
+    def _request_quit(self) -> None:
+        """托盘线程调用：只置标志，主循环下一帧退出并走正常清理。"""
+        self._running = False
+
+    def _mirror_size_tick(self) -> None:
+        """每帧同步控制台尺寸给镜像客户端（变化才发包）。"""
+        mirror = self._mirror
+        if mirror is None:
+            return
+        try:
+            size = self.console.size
+            mirror.set_size(size.width, size.height)
+        except Exception:
+            pass
+
+    def _stop_extras(self) -> None:
+        """退出清理（幂等）：关托盘及其子进程、还原 console、关镜像。"""
+        tray = getattr(self, "_tray", None)
+        if tray is not None:
+            try:
+                tray.stop_children()
+            finally:
+                tray.stop()
+            self._tray = None
+        mirror = getattr(self, "_mirror", None)
+        if mirror is not None:
+            mirror_file = getattr(self, "_mirror_file", None)
+            if mirror_file is not None and self.console.file is mirror_file:
+                try:
+                    self.console.file = None  # rich 回落到 sys.stdout
+                except Exception:
+                    pass
+            try:
+                mirror.close()
+            except Exception:
+                pass
+            self._mirror = None
+            self._mirror_file = None
+
     def run(self):
         fps = max(5, self.cfg.playback.ui_fps)
         frame_time = 1.0 / fps
+        self._start_extras()
+        threading.Thread(target=self._freeze_watchdog, daemon=True,
+                         name="freeze-watchdog").start()
 
         with KeyReader() as keys:
             with Live(console=self.console, screen=False, auto_refresh=False) as live:
                 while self._running:
                     t0 = time.time()
+                    self._heartbeat = time.monotonic()
+                    self._mirror_size_tick()
+                    # 每帧批量清空按键缓冲：帧间隔只消费一个键时，快速打字或
+                    # 输入法整串上屏会在 ConPTY 输入缓冲积压，表现为按键响应
+                    # 滞后数秒。批量消费后仍设上限，避免一帧内触发过多重操作。
+                    budget = 8
                     key = keys.read_key(timeout=0.0)
-                    if key:
+                    while key and budget > 0:
                         self.handle_key(key)
+                        if not self._running:
+                            break
+                        budget -= 1
+                        key = keys.read_key(timeout=0.0)
 
                     if self._pending_dir_setup:
                         self._pending_dir_setup = False
@@ -1630,6 +1852,7 @@ class App:
                             status=self._current_status(),
                         )
                     live.update(renderable, refresh=True)
+                    self._bridge_tick(levels)
 
                     elapsed = time.time() - t0
                     sleep_left = frame_time - elapsed
@@ -1646,6 +1869,12 @@ class App:
         self._cleanup_temp_file()
         self.online_mgr.shutdown()
         self.player.stop()
+        try:
+            self.lyrics_bridge.broadcast({"type": "stop"})
+            self.lyrics_bridge.close()
+        except Exception:
+            pass
+        self._stop_extras()
 
 
 def main():
@@ -1681,6 +1910,12 @@ def main():
         app._cleanup_temp_file()
         app.online_mgr.shutdown()
         app.player.stop()
+        try:
+            app.lyrics_bridge.broadcast({"type": "stop"})
+            app.lyrics_bridge.close()
+        except Exception:
+            pass
+        app._stop_extras()
 
 
 if __name__ == "__main__":

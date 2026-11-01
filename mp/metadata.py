@@ -152,3 +152,43 @@ def write_track_tags(path: str, title: str = "", artist: str = "", album: str = 
         audio.save()
     else:
         raise ValueError(f"不支持的标签格式: {ext}")
+
+
+def read_cover(path: str) -> bytes | None:
+    """提取内嵌封面字节（mp3 APIC / m4a covr / flac picture / ogg METADATA_BLOCK_PICTURE）。
+
+    失败一律返回 None（链路不阻塞，由调用方决定兜底图）。
+    """
+    if MutagenFile is None:
+        return None
+    try:
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".mp3":
+            from mutagen.id3 import ID3
+            try:
+                tags = ID3(path)
+            except Exception:
+                return None
+            apic = tags.getall("APIC")
+            return bytes(apic[0].data) if apic else None
+        if ext in (".m4a", ".mp4"):
+            from mutagen.mp4 import MP4
+            audio = MP4(path)
+            covr = audio.tags.get("covr") if audio.tags else None
+            return bytes(covr[0]) if covr else None
+        if ext == ".flac":
+            from mutagen.flac import FLAC
+            audio = FLAC(path)
+            return bytes(audio.pictures[0].data) if audio.pictures else None
+        if ext == ".ogg":
+            from mutagen.oggvorbis import OggVorbis
+            import base64
+            audio = OggVorbis(path)
+            pics = (audio.tags or {}).get("metadata_block_picture")
+            if pics:
+                from mutagen.flac import Picture
+                return bytes(Picture(base64.b64decode(pics[0])).data)
+            return None
+    except Exception:
+        return None
+    return None

@@ -35,6 +35,7 @@ pip install -r renderer/requirements.txt   # PySide6、pywinpty、pyte、PyYAML
 | 调背景透明度 | 托盘菜单"背景透明度"滑杆，或窗口内 **Ctrl+滚轮** |
 | 键盘控制播放 | 点击窗口获得焦点后，按键原样转发给播放器（space/n/p/←→/↑↓/s/q…，Ctrl+C 也等价 q） |
 | 重载播放器 | 托盘菜单"重载播放器"；改播放器源码默认也会自动重载 |
+| 歌词壁纸 | 托盘菜单勾选"歌词壁纸"按需加载 `lyric_wallpaper/` 组件（独立进程），"壁纸设置面板…"调参数；详见 [lyric_wallpaper/README.md](lyric_wallpaper/README.md) |
 | 退出 | 托盘菜单"退出" |
 
 ## config.json 字段
@@ -62,6 +63,12 @@ pip install -r renderer/requirements.txt   # PySide6、pywinpty、pyte、PyYAML
 | `fg_color` / `bg_color` / `bg_opacity` | — | 默认前景/背景色与背景不透明度（0.05~1.0，仅背景半透明，文字不受影响） |
 | `always_on_top` | `true` | 窗口置顶 |
 | `locked` / `x` / `y` | — | 运行状态自动回写，无需手改 |
+
+`wallpaper`：
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `autostart` | `false` | 渲染器启动时一并拉起歌词壁纸；退出时只关闭自己拉起的实例 |
 
 ## 尺寸如何计算（与终端一致）
 

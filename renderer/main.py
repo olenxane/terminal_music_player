@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QApplication
 from pty_host import PtyHost, ReloadWatcher
 from terminal_model import TerminalModel
 from tray import TrayController, make_icon
+from wallpaper_host import WallpaperHost
 from window import RendererWindow
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -48,6 +49,9 @@ DEFAULTS = {
         "locked": False,
         "x": None,
         "y": None,
+    },
+    "wallpaper": {
+        "autostart": False,
     },
 }
 
@@ -142,11 +146,23 @@ def main() -> int:
 
     player_root = (BASE_DIR / cfg.data["player"]["cwd"]).resolve()
     model = TerminalModel(metrics["cols"], metrics["pty_rows"])
-    host = PtyHost(cfg.data["player"]["command"], player_root,
-                   (metrics["pty_rows"], metrics["cols"]), model,
-                   graceful_key=cfg.data["player"].get("graceful_key", "q"))
+    # --attach：显示外壳模式——连接已运行播放器的 TUI 镜像（只读，
+    # 不另起播放器实例）；默认 ConPTY 模式保持独立使用。
+    attach_mode = "--attach" in sys.argv
+    if attach_mode:
+        from mirror_host import MirrorHost
+        host = MirrorHost(model, player_root)
+    else:
+        host = PtyHost(cfg.data["player"]["command"], player_root,
+                       (metrics["pty_rows"], metrics["cols"]), model,
+                       graceful_key=cfg.data["player"].get("graceful_key", "q"))
     window = RendererWindow(model, host, cfg.data["window"], metrics)
-    tray = TrayController(window, host, cfg)
+    wallpaper = WallpaperHost()
+    tray = TrayController(window, host, cfg, wallpaper)
+    if cfg.data["wallpaper"].get("autostart", False):
+        wallpaper.start()
+    if attach_mode:
+        host.size_changed.connect(window.set_grid_size)
 
     # ---- 持久化：位置 / 透明度 / 锁定 ----
     opacity_save = QTimer()
@@ -173,14 +189,16 @@ def main() -> int:
         host.restart()
 
     auto_reload = bool(cfg.data["player"].get("auto_reload", True))
-    watcher = ReloadWatcher(
-        player_root,
-        cfg.data["player"].get("watch_globs", ["mp/**/*.py"]),
-        cfg.data["player"].get("watch_interval_sec", 2.0),
-        cfg.data["player"].get("watch_debounce_sec", 1.5),
-        5.0,
-        request_restart,
-    )
+    watcher = None
+    if not attach_mode:
+        watcher = ReloadWatcher(
+            player_root,
+            cfg.data["player"].get("watch_globs", ["mp/**/*.py"]),
+            cfg.data["player"].get("watch_interval_sec", 2.0),
+            cfg.data["player"].get("watch_debounce_sec", 1.5),
+            5.0,
+            request_restart,
+        )
 
     def on_state(state: str):
         if state == "exited" and auto_reload:
@@ -191,14 +209,16 @@ def main() -> int:
     host.state_changed.connect(on_state)
 
     def shutdown():
-        watcher.stop()
+        if watcher is not None:
+            watcher.stop()
+        wallpaper.shutdown()
         host.stop()
         persist_window_state()
         app.quit()
 
     tray.quit_requested.connect(shutdown)
 
-    if auto_reload:
+    if watcher is not None:
         watcher.start()
     if not host.start():
         pass  # 启动失败：窗口与托盘照常显示，可在托盘手动重载

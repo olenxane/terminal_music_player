@@ -7,14 +7,22 @@
 from __future__ import annotations
 
 import ctypes
+import threading
+import time
 
 from PySide6.QtCore import Qt, QPoint, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
+from pty_host import append_log
 from terminal_model import char_span
 
 _GWL_EXSTYLE = -20
+
+# 读端健康自愈阈值：播放器正常时每帧都有输出（24fps），10 秒无任何输出只可能
+# 是读线程在 pywinpty read() 中挂死（输出洪峰+缓冲满时的已知死锁场景），继续
+# 下去 ConPTY 缓冲反压会把播放器主线程永久卡死——重启会话自救，代价仅画面重置。
+_READER_IDLE_RESTART_SEC = 10.0
 _WS_EX_LAYERED = 0x00080000
 _WS_EX_TRANSPARENT = 0x00000020
 _HWND_TOPMOST = -1
@@ -94,6 +102,7 @@ class RendererWindow(QWidget):
         self._last_version = -1
         self._drag_from = None
         self._moved = False
+        self._healing = False  # 读端自愈进行中（restart 阻塞数秒，后台线程执行）
 
         self.setFixedWidth(self._cols * self._cell_w)
         self.setFixedHeight(self._height_rows * self._cell_h)
@@ -109,6 +118,19 @@ class RendererWindow(QWidget):
         host.state_changed.connect(self._on_host_state)
 
     def _on_host_state(self, _state: str):
+        self._dirty = True
+        self.update()
+
+    def set_grid_size(self, cols: int):
+        """attach 模式下随播放器控制台宽度调整窗口（高度由 used_height 自适应）。"""
+        cols = max(30, cols)
+        if cols == self._cols:
+            return
+        self._cols = cols
+        self._snapshot = None
+        self._last_version = -1
+        self._row_cache.clear()
+        self.setFixedWidth(self._cols * self._cell_w)
         self._dirty = True
         self.update()
 
@@ -140,6 +162,8 @@ class RendererWindow(QWidget):
     # ---------- 帧刷新与绘制 ----------
 
     def _tick(self):
+        # 健康检查必须在 version 短路 return 之前：卡死时 version 恰恰不再变化
+        self._check_reader_health()
         if self._model.version == self._last_version and not self._dirty:
             return
         self._dirty = False
@@ -153,6 +177,25 @@ class RendererWindow(QWidget):
                 self._row_cache.clear()
                 self.setFixedHeight(self._height_rows * self._cell_h)
         self.update()
+
+    def _check_reader_health(self):
+        """读端健康自愈：子进程存活但长时间无输出 → 读线程已挂死，后台重启会话。
+
+        restart 含 graceful 等待与进程树清理，全程可达数秒，放线程执行避免
+        卡住 Qt 事件循环；_healing 防止重启期间反复触发。
+        """
+        if self._healing or not self._host.is_alive:
+            return
+        if time.monotonic() - self._model.last_feed_ts < _READER_IDLE_RESTART_SEC:
+            return
+        self._healing = True
+        append_log("读端超时无输出，判定读线程挂死，自动重启播放器会话")
+        def _heal():
+            try:
+                self._host.restart()
+            finally:
+                self._healing = False
+        threading.Thread(target=_heal, daemon=True, name="reader-heal").start()
 
     def paintEvent(self, ev):
         p = QPainter(self)
@@ -276,7 +319,7 @@ class RendererWindow(QWidget):
         self._apply_topmost()
 
     def set_opacity(self, v: float):
-        self._opacity = max(0.05, min(1.0, float(v)))
+        self._opacity = max(0, min(1.0, float(v)))
         self.update()
 
     def _apply_ex_style(self):

@@ -16,6 +16,17 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 _PY_ALIASES = {"python", "python3", "python.exe", "python3.exe"}
 
+_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "renderer.log")
+
+
+def append_log(msg: str) -> None:
+    """renderer 自身的诊断日志（读线程异常/自愈重启等），不与播放器日志耦合。"""
+    try:
+        with open(_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
 
 class PtyHost(QObject):
     """一个播放器子进程会话。
@@ -75,6 +86,8 @@ class PtyHost(QObject):
         return True
 
     def _reader(self, proc, gen):
+        # pyte 解析异常的限频记录：同一故障流每帧都来，5 秒记一条即可
+        last_parse_log = 0.0
         try:
             while proc.isalive():
                 try:
@@ -83,7 +96,16 @@ class PtyHost(QObject):
                     break
                 if not data:
                     break
-                self._model.feed(data)
+                try:
+                    self._model.feed(data)
+                except Exception as e:
+                    # 解析异常绝不能让读线程退出：读线程死亡 → ConPTY 输出无人
+                    # 消费 → 缓冲反压 → 播放器主线程写阻塞（UI 永久卡死）。
+                    # 丢弃该段数据保住消费循环，并留痕供事后定位序列来源。
+                    now = time.time()
+                    if now - last_parse_log > 5.0:
+                        last_parse_log = now
+                        append_log(f"pyte 解析异常(数据已丢弃): {type(e).__name__}: {e}")
         finally:
             with self._lock:
                 if gen != self._gen:

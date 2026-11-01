@@ -380,3 +380,13 @@ keybindings:
   dir_setup: u
   exciter: e
   widener: w
+
+# 歌词壁纸渲染器（lyric-wallpaper.exe）IPC 桥
+lyrics_rpc_port: 29717
+lyrics_wallpaper_enabled: true
+
+# 主程序托盘（仅 Windows）：管理歌词壁纸/窗口渲染器子进程 + 常用参数
+tray:
+  enabled: true
+# TUI 镜像端口：窗口渲染器 --attach 外壳模式读取播放器输出流
+ui_mirror_port: 29718
