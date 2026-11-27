@@ -24,10 +24,10 @@
     "font_size": 12,
     "fg_color": "#e6edf3",
     "bg_color": "#10141a",
-    "bg_opacity": 0.85,
+    "bg_opacity": 0,
     "always_on_top": true,
-    "locked": true,
-    "x": 276,
-    "y": 928
+    "locked": false,
+    "x": 244,
+    "y": 875
   }
 }

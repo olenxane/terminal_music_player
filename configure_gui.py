@@ -543,7 +543,7 @@ class ConfigGUI:
         ttk.Label(grp, text="播放模式:").grid(row=1, column=0, sticky="w", padx=4, pady=2)
         self._pb_mode_var = tk.StringVar(value=pb.get("playlist_mode", "sequential"))
         ttk.Combobox(grp, textvariable=self._pb_mode_var, state="readonly", width=10,
-                     values=["sequential", "shuffle", "repeat_one", "repeat_all"]).grid(
+                     values=["sequential", "shuffle", "random", "repeat_one", "repeat_all"]).grid(
             row=1, column=1, sticky="w")
 
         ttk.Label(grp, text="UI FPS:").grid(row=2, column=0, sticky="w", padx=4, pady=2)
@@ -551,10 +551,12 @@ class ConfigGUI:
         ttk.Spinbox(grp, from_=5, to=60, textvariable=self._pb_fps_var, width=6).grid(
             row=2, column=1, sticky="w")
 
-        ttk.Label(grp, text="界面宽度:").grid(row=3, column=0, sticky="w", padx=4, pady=2)
-        self._pb_width_var = tk.IntVar(value=pb.get("ui_width", 50))
-        ttk.Spinbox(grp, from_=30, to=200, textvariable=self._pb_width_var, width=6).grid(
+        ttk.Label(grp, text="最大界面宽度:").grid(row=3, column=0, sticky="w", padx=4, pady=2)
+        self._pb_width_var = tk.IntVar(value=pb.get("ui_width", 0))
+        ttk.Spinbox(grp, from_=0, to=400, textvariable=self._pb_width_var, width=6).grid(
             row=3, column=1, sticky="w")
+        ttk.Label(grp, text="0 = 跟随终端宽度", foreground="#888").grid(
+            row=3, column=2, sticky="w", padx=4)
 
         self._build_marquee_section(parent)
 

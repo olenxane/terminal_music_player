@@ -13,7 +13,7 @@ class Fill:
     COLOR = 0
     IMAGE = 1          # bytes（jpg/png 原数据），渲染端解码缓存
     IMAGE_BLURRED = 2  # 同图放大模糊背景
-    DRAW = 3           # fill=callable(renderer, frame, x, y, w, h, s, alpha)，逐帧程序化绘制
+    DRAW = 3           # fill=callable(renderer, canvas, x, y, w, h, s, alpha)，逐帧程序化绘制
 
 
 class TextAlign:
@@ -109,11 +109,14 @@ class Scene:
         self._index: dict[str, int] = {}
         self.audio = None          # AudioState，由主循环注入
         self.continuous = False    # 动效需要逐帧重画时置 True
+        # 动效自绘的顶层覆盖层 callable(canvas, s)，设置后替代全局底部频谱条
+        self.overlay = None
 
     def clear(self):
         self.nodes.clear()
         self._index.clear()
         self.continuous = False
+        self.overlay = None
 
     def set(self, id_: str, node: Node):
         i = self._index.get(id_)

@@ -22,6 +22,7 @@ CLASS = "LyricWallpaperSettings"
 IDC_SAVE = 100
 IDC_CLOSE = 101
 IDCTL_BASE = 200
+IDC_BROWSE_BASE = 300     # Ctrl.Path 的「浏览…」按钮：基址 + 控件序号
 
 # ---------- 字段描述表 ----------
 
@@ -31,6 +32,7 @@ class Ctrl:
     Color = 2
     Str = 3
     Choice = 4
+    Path = 5   # 文本框 + 「浏览…」按钮（视频文件选择）
 
 
 class Field:
@@ -52,7 +54,9 @@ class Field:
 F_EFFECT = [
     Field("方案", "@effect", "effect", False, Ctrl.Choice,
           ["cover_fade", "list_scroll", "stack_flip", "beat_pulse",
-           "vinyl_spectrum", "aurora_wave", "starfield"], "cover_fade"),
+           "vinyl_spectrum", "aurora_wave", "starfield", "kinetic_type",
+           "video_wallpaper"],
+          "cover_fade"),
 ]
 F_GLOBAL = [
     Field("帧率上限 fps", "global", "fps_cap", True, Ctrl.Num, disp_default="30"),
@@ -72,6 +76,7 @@ F_COVER = [
     Field("封面最大边长 px", "cover", "max_size", False, Ctrl.Num, disp_default="420"),
     Field("封面圆角 px", "cover", "corner_radius", False, Ctrl.Num, disp_default="10"),
     Field("封面投影", "cover", "shadow", False, Ctrl.Bool, default_bool=True),
+    Field("封面横向偏移", "cover", "x_offset", False, Ctrl.Num, disp_default="0"),
     Field("封面纵向偏移", "cover", "y_offset", False, Ctrl.Num, disp_default="-0.04"),
 ]
 F_BG = [
@@ -233,6 +238,53 @@ F_STACK_LYRIC = [
     Field("暂停时歌词亮度", "lyric", "paused_opacity", False, Ctrl.Num, disp_default="0.6"),
 ]
 
+F_KINETIC_LYRIC = [
+    Field("底色", "background", "color", False, Ctrl.Color, disp_default="#000000"),
+    Field("字号", "lyric", "font_size", False, Ctrl.Num, disp_default="96"),
+    Field("字体(auto=系统)", "lyric", "font_family", False, Ctrl.Str, disp_default="auto"),
+    Field("颜色 #RRGGBB(AA)", "lyric", "color", False, Ctrl.Color, disp_default="#FFFFFF"),
+    Field("强调色(auto=封面)", "lyric", "accent_color", False, Ctrl.Str, disp_default="#D01212"),
+    Field("字重", "lyric", "weight", False, Ctrl.Num, disp_default="800"),
+    Field("堆叠左缘", "lyric", "col_x", False, Ctrl.Num, disp_default="0.22"),
+    Field("堆叠最大宽", "lyric", "max_width", False, Ctrl.Num, disp_default="0.46"),
+    Field("当前句高度", "lyric", "anchor_y", False, Ctrl.Num, disp_default="0.62"),
+    Field("小字缩放", "lyric", "small_scale", False, Ctrl.Num, disp_default="0.5"),
+    Field("小字概率", "lyric", "small_chance", False, Ctrl.Num, disp_default="0.4"),
+    Field("强调词概率", "lyric", "red_chance", False, Ctrl.Num, disp_default="0.5"),
+    Field("旧行逐行变暗", "lyric", "dim_step", False, Ctrl.Num, disp_default="0"),
+    Field("入场 ms", "lyric", "enter_ms", False, Ctrl.Num, disp_default="260"),
+    Field("提前量 ms", "lyric", "advance_ms", False, Ctrl.Num, disp_default="0"),
+    Field("暂停时歌词亮度", "lyric", "paused_opacity", False, Ctrl.Num, disp_default="0.6"),
+]
+F_KINETIC_SIDE = [
+    Field("堆满几行后竖排", "side", "stack_rows", False, Ctrl.Num, disp_default="5"),
+    Field("翻转 ms", "side", "flip_ms", False, Ctrl.Num, disp_default="650"),
+    Field("竖排长度(屏高)", "side", "length", False, Ctrl.Num, disp_default="0.85"),
+    Field("竖排最大放大", "side", "max_scale", False, Ctrl.Num, disp_default="3"),
+    Field("与堆叠间距", "side", "gap", False, Ctrl.Num, disp_default="0.03"),
+    Field("竖排中心高度", "side", "center_y", False, Ctrl.Num, disp_default="0.48"),
+]
+F_KINETIC_CAM = [
+    Field("鼓点镜头缩放", "camera", "enabled", False, Ctrl.Bool,
+          default_bool=True),
+    Field("最缩小", "camera", "min", False, Ctrl.Num, disp_default="0.93"),
+    Field("最放大", "camera", "max", False, Ctrl.Num, disp_default="1.1"),
+    Field("镜头跟随 ms", "camera", "ease_ms", False, Ctrl.Num, disp_default="280"),
+    Field("镜头中心 X", "camera", "center_x", False, Ctrl.Num, disp_default="0.5"),
+    Field("镜头中心 Y", "camera", "center_y", False, Ctrl.Num, disp_default="0.44"),
+]
+
+F_VIDEO = [
+    Field("视频文件", "video", "path", False, Ctrl.Path, disp_default=""),
+    Field("ffmpeg 路径(空=自动)", "video", "ffmpeg_path", False, Ctrl.Path,
+          disp_default=""),
+    Field("循环播放", "video", "loop", False, Ctrl.Bool, default_bool=True),
+    Field("歌词显示", "video", "lyric_enabled", False, Ctrl.Bool,
+          default_bool=True),
+    Field("画面压暗", "video", "dim", False, Ctrl.Num, disp_default="0.25"),
+    Field("帧率覆盖(0=自动)", "video", "fps", False, Ctrl.Num, disp_default="0"),
+]
+
 _L_LEFT_BASE = [("动效", F_EFFECT), ("全局", F_GLOBAL), ("底部频谱条", F_SPECTRUM_BAR)]
 _L_COVER_FADE = [("歌词", F_LYRIC)]
 _L_LIST_SCROLL = [("歌词", F_LYRIC_SCROLL), ("曲目信息", F_INFO)]
@@ -251,6 +303,12 @@ def _cols_for(effect_id: str):
         return [_L_LEFT_BASE, [("极光", F_AURORA), ("歌词", F_PAIR_LYRIC)]]
     if effect_id == "starfield":
         return [_L_LEFT_BASE, [("星空", F_STARS), ("歌词", F_PAIR_LYRIC)]]
+    if effect_id == "kinetic_type":
+        return [_L_LEFT_BASE + [("竖排巨字", F_KINETIC_SIDE),
+                                ("鼓点镜头", F_KINETIC_CAM)],
+                [("歌词", F_KINETIC_LYRIC)]]
+    if effect_id == "video_wallpaper":
+        return [_L_LEFT_BASE, [("视频", F_VIDEO), ("歌词", F_PAIR_LYRIC)]]
     left = [("动效", F_EFFECT), ("全局", F_GLOBAL), ("封面", F_COVER),
             ("背景", F_BG), ("底部频谱条", F_SPECTRUM_BAR)]
     return [left, _L_LIST_SCROLL if effect_id == "list_scroll" else _L_COVER_FADE]
@@ -370,6 +428,11 @@ def _register_class(hinst):
             if cid == IDC_CLOSE:
                 w.user32.DestroyWindow(hwnd)
                 return 0
+            if (ps is not None and
+                    IDC_BROWSE_BASE <= cid <
+                    IDC_BROWSE_BASE + len(ps.ctrls)):
+                _browse_for(ps, hwnd, cid - IDC_BROWSE_BASE)
+                return 0
             return w.user32.DefWindowProcW(hwnd, msg, wp, lp)
         if msg == w.WM_CLOSE:
             w.user32.DestroyWindow(hwnd)
@@ -450,6 +513,19 @@ def _build_controls(hwnd, ps: PanelState, dpi: int, hinst: int):
                         w.user32.SendMessageW(h, w.CB_ADDSTRING, 0,
                                               ctypes.cast(buf, ctypes.c_void_p).value)
                     w.user32.SendMessageW(h, w.CB_SETCURSEL, sel, 0)
+                elif f.ctrl == Ctrl.Path:
+                    # 文本框缩短，右侧留「浏览…」按钮
+                    btn_w = s(52)
+                    text = str(val) if isinstance(val, str) else f.disp_default
+                    h = _mk(hwnd, "EDIT", text,
+                            child_style | w.ES_AUTOHSCROLL | w.ES_LEFT,
+                            w.WS_EX_CLIENTEDGE,
+                            col_x + ctrl_x, y, ctrl_w - btn_w - s(6), s(22),
+                            cid, hinst, ps.font)
+                    _mk(hwnd, "BUTTON", "浏览…",
+                        child_style | w.BS_PUSHBUTTON, 0,
+                        col_x + ctrl_x + ctrl_w - btn_w, y, btn_w, s(22),
+                        IDC_BROWSE_BASE + len(ps.ctrls), hinst, ps.font)
                 else:
                     if isinstance(val, (int, float)) and not isinstance(val, bool):
                         text = _fmt_num(float(val))
@@ -477,6 +553,9 @@ def _read_ctrl(f: Field, hwnd: int):
     buf = (ctypes.c_wchar * 256)()
     w.user32.SendMessageW(hwnd, w.WM_GETTEXT, 256, ctypes.addressof(buf))
     text = buf.value.strip()
+    if f.ctrl == Ctrl.Path:
+        # 容忍「复制文件地址」带上的引号；留空即清除
+        return text.strip('"').strip()
     if f.ctrl == Ctrl.Num:
         try:
             v = float(text)
@@ -488,6 +567,38 @@ def _read_ctrl(f: Field, hwnd: int):
             raise ValueError(f"「{f.label}」需要 #RRGGBB 或 #RRGGBBAA，当前是 {text!r}")
         return text
     return text
+
+
+_VIDEO_FILTER = (
+    "视频文件\x00*.mp4;*.mkv;*.avi;*.webm;*.mov;*.flv;*.m4v;*.wmv;"
+    "*.ts;*.m2ts\x00所有文件\x00*.*\x00\x00")
+
+
+def _browse_for(ps: PanelState, parent: int, idx: int):
+    """「浏览…」按钮：弹出视频文件对话框，选中后回填对应文本框。"""
+    if not (0 <= idx < len(ps.ctrls)):
+        return
+    f, h_edit = ps.ctrls[idx]
+    filter_buf = ctypes.create_unicode_buffer(_VIDEO_FILTER)
+    file_buf = ctypes.create_unicode_buffer(1024)
+    # 以当前文本框内容为初始值（路径含目录时对话框直接落在该目录）
+    cur = (ctypes.c_wchar * 1024)()
+    w.user32.SendMessageW(h_edit, w.WM_GETTEXT, 1024,
+                          ctypes.addressof(cur))
+    if cur.value:
+        file_buf.value = cur.value
+    ofn = w.OPENFILENAMEW()
+    ofn.lStructSize = ctypes.sizeof(w.OPENFILENAMEW)
+    ofn.hwndOwner = parent
+    ofn.hInstance = hinst_holder[0]
+    ofn.lpstrFilter = ctypes.cast(filter_buf, ctypes.c_void_p)
+    ofn.lpstrFile = ctypes.cast(file_buf, ctypes.c_void_p)
+    ofn.nMaxFile = len(file_buf)
+    ofn.lpstrTitle = "选择视频文件"
+    ofn.Flags = (w.OFN_FILEMUSTEXIST | w.OFN_PATHMUSTEXIST |
+                 w.OFN_HIDEREADONLY)
+    if w.comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
+        w.user32.SetWindowTextW(h_edit, file_buf.value)
 
 
 def _set_path(obj: dict, keys: list, v):

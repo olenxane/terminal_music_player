@@ -19,40 +19,105 @@
     --accent: #c99a5b;
     --radius: 16px;
     --shadow: 0 1px 2px rgba(70, 60, 40, .05), 0 10px 30px rgba(70, 60, 40, .06);
+    --shadow-lift: 0 2px 4px rgba(70, 60, 40, .06), 0 16px 38px rgba(70, 60, 40, .10);
     --serif: "Noto Serif SC", "Source Han Serif SC", "STZhongsong", "SimSun", serif;
   }
+  ::selection { background: rgba(201, 154, 91, .28); }
+  ::-webkit-scrollbar { width: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #d3cbb6; border-radius: 5px; border: 2px solid var(--bg); }
+  ::-webkit-scrollbar-thumb:hover { background: #bfb6a0; }
+
   body {
     font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
     color: var(--ink);
     line-height: 1.65;
     min-height: 100vh;
     background:
       radial-gradient(1100px 480px at 50% -120px, #fdfcf7 0%, rgba(253, 252, 247, 0) 70%),
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.05 0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E"),
       var(--bg);
   }
-  .page { max-width: 920px; margin: 0 auto; padding: 52px 22px 64px; }
+  .page { max-width: 920px; margin: 0 auto; padding: 56px 22px 64px; }
+
+  /* ---- 入场动画 ---- */
+  @keyframes rise {
+    from { opacity: 0; transform: translateY(14px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .hero > *, .cards .card, .section, .foot {
+    opacity: 0;
+  }
+  body.ready .hero > *, body.ready .cards .card, body.ready .section, body.ready .foot {
+    animation: rise .55s cubic-bezier(.22, .68, .32, 1) both;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .hero > *, .cards .card, .section, .foot { opacity: 1 !important; animation: none !important; }
+    * { transition: none !important; }
+  }
 
   /* ---- 头部 ---- */
-  .hero { text-align: center; margin-bottom: 40px; }
-  .ornament { color: var(--accent); font-size: 12px; letter-spacing: 6px; margin-bottom: 14px; }
-  .ornament::before, .ornament::after { content: ""; display: inline-block; width: 56px; height: 1px;
-    background: linear-gradient(to right, transparent, var(--line), transparent); vertical-align: middle; margin: 0 14px; }
-  .hero h1 {
-    font-family: var(--serif); font-size: 34px; font-weight: 600;
-    letter-spacing: 16px; text-indent: 16px; color: #37424b;
+  .hero { position: relative; text-align: center; margin-bottom: 44px; }
+  .hero::before {
+    content: "♪"; position: absolute; top: -38px; right: 6%;
+    font-family: var(--serif); font-size: 190px; line-height: 1;
+    color: rgba(74, 107, 138, .05); pointer-events: none; user-select: none;
+    transform: rotate(-8deg);
   }
-  .hero .range { color: var(--muted); font-size: 13px; letter-spacing: 3px; margin-top: 10px; }
-  .hero .hero-line { font-family: var(--serif); font-size: 17px; color: #5c6a63; margin-top: 16px; }
-  .hero .hero-line b { color: var(--primary); font-weight: 600; padding: 0 2px; }
+  .hero::after {
+    content: "♫"; position: absolute; top: 52px; left: 4%;
+    font-family: var(--serif); font-size: 120px; line-height: 1;
+    color: rgba(123, 154, 139, .06); pointer-events: none; user-select: none;
+    transform: rotate(10deg);
+  }
+  .ornament { color: var(--accent); font-size: 12px; letter-spacing: 6px; margin-bottom: 16px; }
+  .ornament::before, .ornament::after { content: ""; display: inline-block; width: 56px; height: 1px;
+    background: linear-gradient(to right, transparent, var(--accent), transparent); vertical-align: middle; margin: 0 14px; opacity: .5; }
+  .hero h1 {
+    font-family: var(--serif); font-size: 36px; font-weight: 600;
+    letter-spacing: 16px; text-indent: 16px; color: #37424b;
+    text-shadow: 0 1px 0 rgba(255, 255, 255, .8);
+  }
+  .hero .latin {
+    font-size: 10px; letter-spacing: 5.5px; text-indent: 5.5px;
+    color: var(--faint); margin-top: 8px; text-transform: uppercase;
+  }
+  .hero .range {
+    display: inline-block; margin-top: 14px; padding: 3px 18px;
+    border: 1px solid var(--line); border-radius: 999px; background: rgba(255, 254, 250, .7);
+    color: var(--muted); font-size: 12.5px; letter-spacing: 3px; text-indent: 1px;
+  }
+  .hero .hero-line { font-family: var(--serif); font-size: 17px; color: #5c6a63; margin-top: 18px; }
+  .hero .hero-line b {
+    color: var(--primary); font-weight: 600; padding: 0 3px; font-size: 19px;
+  }
 
   /* ---- 概览卡片 ---- */
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 14px; margin-bottom: 36px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 14px; margin-bottom: 38px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
-  .stat { padding: 22px 16px 18px; text-align: center; }
-  .stat .num { font-family: var(--serif); font-size: 31px; font-weight: 600; color: var(--primary); line-height: 1.2; }
+  .stat {
+    position: relative; padding: 20px 16px 18px; text-align: center; overflow: hidden;
+    transition: transform .25s ease, box-shadow .25s ease;
+  }
+  .stat::before {
+    content: ""; position: absolute; inset: 0 0 auto 0; height: 3px;
+    background: linear-gradient(to right, transparent, var(--sage), var(--primary), transparent);
+    opacity: .55;
+  }
+  .stat:hover { transform: translateY(-3px); box-shadow: var(--shadow-lift); }
+  .stat .icon {
+    width: 34px; height: 34px; margin: 0 auto 10px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    color: var(--primary);
+    background: radial-gradient(circle at 35% 30%, #eef3f0, #e2e9e4);
+    box-shadow: inset 0 0 0 1px rgba(74, 107, 138, .12);
+  }
+  .stat .icon svg { width: 17px; height: 17px; }
+  .stat .num { font-family: var(--serif); font-size: 31px; font-weight: 600; color: var(--primary); line-height: 1.2; font-variant-numeric: tabular-nums; }
   .stat .num small { font-size: 13px; color: var(--muted); font-weight: 400; margin-left: 3px; }
-  .stat .lab { font-size: 12.5px; color: var(--muted); letter-spacing: 4px; text-indent: 4px; margin-top: 6px; }
-  .stat .sub { font-size: 11.5px; color: var(--faint); margin-top: 2px; }
+  .stat .lab { font-size: 12.5px; color: var(--muted); letter-spacing: 4px; text-indent: 4px; margin-top: 7px; }
+  .stat .sub { font-size: 11.5px; color: var(--faint); margin-top: 3px; }
 
   /* ---- 分区 ---- */
   .section { margin-bottom: 32px; }
@@ -61,7 +126,13 @@
     font-family: var(--serif); font-size: 17px; font-weight: 600;
     letter-spacing: 5px; color: #4b5560;
   }
-  .section h2::before { content: ""; width: 6px; height: 6px; background: var(--accent); transform: rotate(45deg); flex: none; }
+  .section h2 .h2-ic {
+    flex: none; width: 26px; height: 26px; border-radius: 8px;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--accent); background: rgba(201, 154, 91, .1);
+    box-shadow: inset 0 0 0 1px rgba(201, 154, 91, .18);
+  }
+  .section h2 .h2-ic svg { width: 15px; height: 15px; }
   .section h2::after { content: ""; flex: 1; height: 1px; background: linear-gradient(to right, var(--line) 55%, transparent); }
   .pad { padding: 22px 24px; }
   .note { padding: 0 24px 18px; font-size: 11.5px; color: var(--faint); }
@@ -71,7 +142,14 @@
   .chart-wrap svg { display: block; width: 100%; }
   .dbar { fill: url(#gradBar); transition: fill .15s; cursor: pointer; }
   .dbar:hover { fill: #4a6b8a; }
+  .dbar.anim { animation: barGrow .55s cubic-bezier(.2, .7, .3, 1) both; }
+  @keyframes barGrow { from { transform: scaleY(0); } }
+  .dbar.anim { transform-box: fill-box; transform-origin: bottom; }
   .xlabel { font-size: 10.5px; fill: #a49c89; text-anchor: middle; font-family: inherit; }
+  .ylabel { font-size: 10px; fill: #c2baa6; text-anchor: end; font-family: inherit; }
+  .gridline { stroke: #ece7d9; stroke-dasharray: 3 4; }
+  .avgline { stroke: var(--accent); stroke-dasharray: 5 4; opacity: .75; }
+  .avgtext { font-size: 10px; fill: var(--accent); text-anchor: end; font-family: inherit; }
   .chart-tip {
     position: absolute; pointer-events: none; z-index: 5; white-space: nowrap;
     background: #3f4a45; color: #f7f5ee; font-size: 12px; line-height: 1.6;
@@ -84,15 +162,28 @@
   .song-list { list-style: none; padding: 8px 0; }
   .song-row { display: flex; align-items: center; gap: 14px; padding: 10px 24px; transition: background .15s; }
   .song-row:hover { background: #faf8f1; }
-  .rank { font-family: var(--serif); font-size: 17px; color: #bcb49e; width: 24px; text-align: center; flex: none; }
-  .rank.top { color: var(--accent); }
+  .rank {
+    flex: none; width: 27px; height: 27px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-family: var(--serif); font-size: 13px; color: #a49c89;
+    background: #f3efe4; box-shadow: inset 0 0 0 1px rgba(70, 60, 40, .06);
+  }
+  .rank.m1 { color: #fff; background: linear-gradient(135deg, #ddb85f, #b58f38); box-shadow: 0 2px 6px rgba(181, 143, 56, .4); }
+  .rank.m2 { color: #fff; background: linear-gradient(135deg, #c6cfd8, #93a1ac); box-shadow: 0 2px 6px rgba(147, 161, 172, .4); }
+  .rank.m3 { color: #fff; background: linear-gradient(135deg, #d1a377, #a97a4e); box-shadow: 0 2px 6px rgba(169, 122, 78, .4); }
   .song-main { flex: 1; min-width: 0; }
-  .song-title { font-size: 14.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .song-title { font-size: 14.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .song-sub { font-size: 11px; color: var(--faint); margin-top: 3px; letter-spacing: .5px; }
-  .song-bar { height: 4px; background: #f0ece0; border-radius: 2px; margin-top: 7px; overflow: hidden; }
-  .song-bar i { display: block; height: 100%; border-radius: 2px;
-    background: linear-gradient(to right, var(--sage), var(--primary)); }
-  .song-count { flex: none; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .song-bar { height: 5px; background: #f0ece0; border-radius: 3px; margin-top: 7px; overflow: hidden; }
+  .song-bar i { display: block; height: 100%; border-radius: 3px; width: 0;
+    background: linear-gradient(to right, var(--sage), var(--primary));
+    transition: width .8s cubic-bezier(.2, .7, .3, 1); }
+  .song-row:hover .song-bar i { filter: brightness(1.08); }
+  .song-count {
+    flex: none; font-size: 13px; color: var(--primary); font-weight: 600;
+    font-variant-numeric: tabular-nums; min-width: 42px; text-align: right;
+  }
+  .song-count small { font-size: 11px; color: var(--muted); font-weight: 400; }
 
   /* ---- 一周节奏 ---- */
   .week-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 10px; padding: 24px 24px 16px; }
@@ -100,46 +191,107 @@
   .wval { font-size: 11px; color: #a49c89; margin-bottom: 6px; font-variant-numeric: tabular-nums; }
   .wzone { height: 112px; display: flex; align-items: flex-end; justify-content: center; }
   .wbar { width: min(34px, 72%); min-height: 4px; border-radius: 6px 6px 3px 3px;
-    background: linear-gradient(to top, var(--sage), #a9c2b4); transition: height .6s ease; }
+    background: linear-gradient(to top, var(--sage), #a9c2b4); transition: height .7s cubic-bezier(.2, .7, .3, 1); }
   .wcol.weekend .wbar { background: linear-gradient(to top, #d3a874, #e3cda4); }
+  .wcol.max .wbar { box-shadow: 0 0 0 1.5px rgba(201, 154, 91, .35), 0 4px 12px rgba(201, 154, 91, .28); }
+  .wcol.max .wval { color: var(--accent); font-weight: 600; }
   .wlabel { font-size: 12px; color: var(--muted); margin-top: 9px; letter-spacing: 1px; }
+  .wcol.weekend .wlabel { color: #c09a67; }
 
   /* ---- 听歌时段 ---- */
   .hour-grid { display: flex; align-items: flex-end; gap: 3px; height: 118px; padding: 26px 24px 4px; }
   .hzone { flex: 1; height: 100%; display: flex; align-items: flex-end; }
   .hbar { flex: 1; min-height: 3px; border-radius: 3px 3px 0 0;
-    background: linear-gradient(to top, #9db8a6, #c9d8cf); transition: height .6s ease; }
-  .hbar.peak { background: linear-gradient(to top, var(--accent), #e3cda4); }
+    transition: height .7s cubic-bezier(.2, .7, .3, 1); }
+  .hbar.b-night { background: linear-gradient(to top, #8a97b8, #b6c0d6); }
+  .hbar.b-morning { background: linear-gradient(to top, #9db8a6, #c9d8cf); }
+  .hbar.b-afternoon { background: linear-gradient(to top, #7f9db4, #b3c6d4); }
+  .hbar.b-evening { background: linear-gradient(to top, #d3a874, #e3cda4); }
+  .hbar.peak { background: linear-gradient(to top, var(--accent), #e3cda4);
+    box-shadow: 0 0 0 1.5px rgba(201, 154, 91, .3), 0 3px 10px rgba(201, 154, 91, .3); }
   .hour-labels { display: flex; gap: 3px; padding: 6px 24px 4px; }
   .hl { flex: 1; text-align: center; font-size: 10.5px; color: #a49c89; }
 
   /* ---- 来源分布 ---- */
   .plat-list { list-style: none; padding: 10px 0; }
-  .plat-row { display: flex; align-items: center; gap: 14px; padding: 9px 24px; }
-  .plat-name { width: 96px; flex: none; font-size: 14px; color: #57523f; }
+  .plat-row { display: flex; align-items: center; gap: 14px; padding: 9px 24px; transition: background .15s; }
+  .plat-row:hover { background: #faf8f1; }
+  .plat-name { width: 96px; flex: none; font-size: 14px; color: #57523f; display: flex; align-items: center; gap: 8px; }
+  .plat-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
   .plat-bar { flex: 1; height: 8px; background: #f0ece0; border-radius: 4px; overflow: hidden; }
-  .plat-bar i { display: block; height: 100%; border-radius: 4px;
-    background: linear-gradient(to right, #d3a874, #e3cda4); }
+  .plat-bar i { display: block; height: 100%; border-radius: 4px; width: 0;
+    transition: width .8s cubic-bezier(.2, .7, .3, 1); }
   .plat-count { flex: none; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
   /* ---- 声源标签 ---- */
-  .pills { display: flex; flex-wrap: wrap; gap: 10px; padding: 22px 24px 8px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 10px; padding: 22px 24px 8px; align-items: baseline; }
   .pill { border: 1px solid var(--line); background: #fbf9f3; border-radius: 999px; padding: 5px 15px;
-    font-size: 13px; color: #5c6157; transition: border-color .15s, color .15s; }
-  .pill:hover { border-color: var(--sage); color: var(--primary); }
-  .pill b { color: var(--primary); font-weight: 600; margin-left: 7px; font-size: 11.5px; }
+    color: #5c6157; line-height: 1.4;
+    transition: border-color .15s, color .15s, transform .15s, box-shadow .15s; }
+  .pill:hover { border-color: var(--sage); color: var(--primary); transform: translateY(-1px);
+    box-shadow: 0 4px 12px rgba(70, 60, 40, .08); }
+  .pill b { color: var(--primary); font-weight: 600; margin-left: 7px; font-size: .82em; }
 
   /* ---- 小记 ---- */
-  .highlights { list-style: none; padding: 20px 26px; }
-  .highlights li { padding: 7px 0; font-size: 14.5px; color: #57523f; }
+  .highlights { list-style: none; padding: 14px 26px; }
+  .highlights li { padding: 11px 0 11px 2px; font-size: 14.5px; color: #57523f;
+    border-bottom: 1px dashed #ece7d9; }
+  .highlights li:last-child { border-bottom: none; }
   .highlights li::before { content: "◆"; color: var(--accent); font-size: 8px; margin-right: 13px; vertical-align: 2px; }
 
   /* ---- 页脚与状态 ---- */
   .foot { text-align: center; color: var(--faint); font-size: 12px; margin-top: 46px; letter-spacing: 1.5px; }
-  .state { text-align: center; color: var(--muted); padding: 80px 0; font-size: 14px; letter-spacing: 3px; }
+  .foot::before { content: "♪"; display: block; color: var(--accent); opacity: .55; font-size: 15px; margin-bottom: 8px; }
+  .state { display: flex; align-items: center; justify-content: center; gap: 12px;
+    color: var(--muted); padding: 80px 0; font-size: 14px; letter-spacing: 3px; }
+  .state[hidden] { display: none; }
+  .state::before {
+    content: ""; width: 18px; height: 18px; flex: none; border-radius: 50%;
+    border: 2px solid var(--line); border-top-color: var(--accent);
+    animation: spin .9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ---- 局域网同步 ---- */
+  .sync-bar { text-align: center; margin-top: 34px; }
+  .sync-btn { font: inherit; font-size: 12.5px; letter-spacing: 2px; color: var(--muted);
+    background: none; border: 1px solid var(--line); border-radius: 999px;
+    padding: 8px 22px; cursor: pointer; transition: color .15s, border-color .15s; }
+  .sync-btn:hover { color: var(--primary); border-color: var(--sage); }
+  .sync-overlay { position: fixed; inset: 0; z-index: 20; display: flex; align-items: center;
+    justify-content: center; background: rgba(60, 58, 51, .28); }
+  .sync-overlay[hidden] { display: none; }
+  .sync-panel { width: min(440px, calc(100vw - 40px)); background: var(--card);
+    border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow);
+    padding: 26px 26px 22px; }
+  .sync-panel h3 { font-family: var(--serif); font-size: 16px; font-weight: 600;
+    letter-spacing: 4px; color: #4b5560; margin-bottom: 8px; }
+  .sync-panel .desc { font-size: 12px; color: var(--faint); line-height: 1.8; margin-bottom: 14px; }
+  .sync-current { font-size: 11.5px; color: var(--faint); line-height: 1.7; margin-bottom: 12px; }
+  .sync-current:empty { display: none; }
+  .sync-fields { display: flex; gap: 10px; margin-bottom: 14px; }
+  .sync-fields input { flex: 1; min-width: 0; font: inherit; font-size: 13.5px; padding: 8px 12px;
+    border: 1px solid var(--line); border-radius: 9px; background: #fbf9f3;
+    color: var(--ink); outline: none; transition: border-color .15s; }
+  .sync-fields input:focus { border-color: var(--sage); }
+  .sync-fields .port { flex: 0 0 86px; }
+  .sync-actions { display: flex; gap: 9px; flex-wrap: wrap; }
+  .sync-actions button { font: inherit; font-size: 12.5px; padding: 7px 16px; border-radius: 999px;
+    border: 1px solid var(--line); background: #fbf9f3; color: #57523f;
+    cursor: pointer; transition: border-color .15s, color .15s, opacity .15s; }
+  .sync-actions button:hover { border-color: var(--sage); color: var(--primary); }
+  .sync-actions button:disabled { opacity: .55; cursor: default; }
+  .sync-actions .primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+  .sync-actions .primary:hover { color: #fff; border-color: var(--primary); opacity: .9; }
+  .sync-msg { margin-top: 14px; font-size: 12.5px; line-height: 1.7; color: var(--muted);
+    min-height: 1.2em; white-space: pre-wrap; }
+  .sync-msg.ok { color: var(--sage); }
+  .sync-msg.err { color: #b0654a; }
 
   @media (max-width: 560px) {
-    .page { padding-top: 36px; }
+    .page { padding-top: 40px; }
+    .hero::before { font-size: 130px; right: 2%; }
+    .hero::after { display: none; }
     .hero h1 { font-size: 26px; letter-spacing: 9px; text-indent: 9px; }
     .hero .hero-line { font-size: 15px; }
     .pad, .pills, .highlights, .song-row, .week-grid { padding-left: 16px; padding-right: 16px; }
@@ -151,32 +303,34 @@
   <header class="hero">
     <div class="ornament">✦</div>
     <h1>听歌报告</h1>
-    <p class="range" id="hero-range"></p>
+    <div class="latin">Listening Report</div>
+    <p><span class="range" id="hero-range"></span></p>
     <p class="hero-line" id="hero-line"></p>
   </header>
 
   <section class="cards" id="cards"></section>
 
   <section class="section">
-    <h2>每日收听</h2>
+    <h2><span class="h2-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M5 20v-7M10 20V6M15 20v-4M20 20v-9"/></svg></span>每日收听</h2>
     <div class="card chart-card">
       <div class="chart-wrap" id="daily-chart"></div>
       <div class="chart-tip" id="chart-tip" hidden></div>
+      <p class="note" id="daily-note"></p>
     </div>
   </section>
 
   <section class="section">
-    <h2>最常播放</h2>
+    <h2><span class="h2-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 4H7v6a5 5 0 0 0 10 0V4z"/><path d="M7 6H4.5a2 2 0 0 0 2 4h.5M17 6h2.5a2 2 0 0 1-2 4H17M12 15v3M8.5 21h7"/></svg></span>最常播放</h2>
     <div class="card"><ol class="song-list" id="top-songs"></ol></div>
   </section>
 
   <section class="section">
-    <h2>一周节奏</h2>
+    <h2><span class="h2-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="4" y="5.5" width="16" height="14.5" rx="2"/><path d="M4 10.5h16M9 3.5v4M15 3.5v4"/><path d="M8.2 14.6h.01M12 14.6h.01M15.8 14.6h.01M8.2 17.4h.01M12 17.4h.01"/></svg></span>一周节奏</h2>
     <div class="card"><div class="week-grid" id="week"></div></div>
   </section>
 
   <section class="section" id="hours-section" hidden>
-    <h2>听歌时段</h2>
+    <h2><span class="h2-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg></span>听歌时段</h2>
     <div class="card">
       <div class="hour-grid" id="hours"></div>
       <div class="hour-labels" id="hour-labels"></div>
@@ -185,7 +339,7 @@
   </section>
 
   <section class="section" id="platforms-section" hidden>
-    <h2>听歌来源</h2>
+    <h2><span class="h2-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3.5 13.2l8.5 4.7 8.5-4.7"/></svg></span>听歌来源</h2>
     <div class="card">
       <ul class="plat-list" id="platforms"></ul>
       <p class="note">更早的历史迁移记录统一记为「本地文件」。</p>
@@ -193,7 +347,7 @@
   </section>
 
   <section class="section" id="singers-section" hidden>
-    <h2>常听歌手</h2>
+    <h2><span class="h2-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></span>常听歌手</h2>
     <div class="card">
       <div class="pills" id="singers"></div>
       <p class="note">统计自播放时记录的歌手信息。</p>
@@ -201,7 +355,7 @@
   </section>
 
   <section class="section" id="artists-section" hidden>
-    <h2>常听声音</h2>
+    <h2><span class="h2-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg></span>常听声音</h2>
     <div class="card">
       <div class="pills" id="artists"></div>
       <p class="note">依据歌名中的标签与后缀启发式识别，仅供参考。</p>
@@ -209,9 +363,36 @@
   </section>
 
   <section class="section" id="hl-section" hidden>
-    <h2>小记</h2>
+    <h2><span class="h2-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 19.5l.9-3.8L16.6 4.5a2.1 2.1 0 0 1 3 3L8.3 18.7l-3.8.8z"/><path d="M14.8 6.3l3 3"/></svg></span>小记</h2>
     <div class="card"><ul class="highlights" id="highlights"></ul></div>
   </section>
+
+  <div class="sync-bar">
+    <button class="sync-btn" id="sync-open" type="button">⇣ 同步局域网数据</button>
+  </div>
+
+  <div class="sync-overlay" id="sync-overlay" hidden>
+    <div class="sync-panel" role="dialog" aria-modal="true" aria-label="同步局域网数据">
+      <h3>同步局域网数据</h3>
+      <p class="desc">从手机（设置页开启同步服务）或另一台电脑的报告服务器拉取听歌数据并合并。
+        合并规则与手机端一致：同日播放明细去重追加、时长取较大值不双计。
+        本机 stats.json 不会被修改，同步数据单独存于 stats_remote.json。</p>
+      <p class="sync-current" id="sync-current"></p>
+      <div class="sync-fields">
+        <input id="sync-host" placeholder="局域网 IP，如 192.168.1.8"
+               autocomplete="off" spellcheck="false" inputmode="url">
+        <input id="sync-port" class="port" placeholder="端口" value="8765"
+               autocomplete="off" inputmode="numeric">
+      </div>
+      <div class="sync-actions">
+        <button id="sync-go" class="primary" type="button">开始同步</button>
+        <button id="sync-ping" type="button">检测连通</button>
+        <button id="sync-clear" type="button">清除同步数据</button>
+        <button id="sync-close" type="button">关闭</button>
+      </div>
+      <div class="sync-msg" id="sync-msg"></div>
+    </div>
+  </div>
 
   <footer class="foot" id="foot" hidden></footer>
   <div class="state" id="state">正在生成报告…</div>
@@ -223,6 +404,7 @@
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const fmtInt = (n) => Number(n).toLocaleString("zh-CN");
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   function fmtDur(sec) {
     sec = Math.max(0, Math.round(sec));
@@ -242,6 +424,42 @@
     return `${+m} 月 ${+d} 日`;
   }
 
+  /* 渲染完成后统一做入场动画 */
+  function reveal() {
+    document.body.classList.add("ready");
+    if (reducedMotion) return;
+    const els = [...document.querySelectorAll(
+      ".hero > *, .cards .card, .section:not([hidden]), .foot:not([hidden])")];
+    els.forEach((el, i) => { el.style.animationDelay = (i * 70) + "ms"; });
+  }
+
+  /* 概览数字滚动 */
+  function countUp(el, target, fmt, dur) {
+    if (reducedMotion) { el.textContent = fmt(target); return; }
+    const t0 = performance.now();
+    const tick = (t) => {
+      const p = Math.min(1, (t - t0) / (dur || 900));
+      const eased = 1 - Math.pow(1 - p, 3);
+      el.textContent = fmt(target * eased);
+      if (p < 1) requestAnimationFrame(tick);
+      else el.textContent = fmt(target);
+    };
+    requestAnimationFrame(tick);
+  }
+
+  /* 条形高度/宽度动画：先用 0 渲染，下一帧再给到目标值 */
+  function animateSizes(root, sel, prop, valueOf) {
+    const nodes = root.querySelectorAll(sel);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        nodes.forEach((el, i) => {
+          el.style.transitionDelay = (i * 40) + "ms";
+          el.style[prop] = valueOf(el);
+        });
+      });
+    });
+  }
+
   /* ---- 头部与概览 ---- */
   function renderHero(data) {
     const { start, end, span_days, active_days } = data.range;
@@ -256,53 +474,104 @@
     }
   }
 
+  const STAT_ICONS = {
+    clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>',
+    note: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>',
+    disc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.5"/></svg>',
+    calendar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="4" y="5.5" width="16" height="14.5" rx="2"/><path d="M4 10.5h16M9 3.5v4M15 3.5v4"/></svg>',
+  };
+
   function renderCards(data) {
     const t = data.totals, streak = data.highlights.max_streak;
     const uniqueRatio = t.plays ? Math.round(t.unique_songs / t.plays * 100) : 0;
     const items = [
-      { num: (t.seconds / 3600).toFixed(1), unit: "小时", lab: "累计收听", sub: fmtDur(t.seconds) },
-      { num: fmtInt(t.plays), unit: "次", lab: "播放歌曲", sub: "每一次按下播放" },
-      { num: fmtInt(t.unique_songs), unit: "首", lab: "听过曲目", sub: `占播放的 ${uniqueRatio}%` },
-      { num: fmtInt(data.range.active_days), unit: "天", lab: "活跃天数",
+      { icon: "clock", value: t.seconds / 3600, fmt: (v) => v.toFixed(1), unit: "小时",
+        lab: "累计收听", sub: fmtDur(t.seconds) },
+      { icon: "note", value: t.plays, fmt: fmtInt, unit: "次",
+        lab: "播放歌曲", sub: "每一次按下播放" },
+      { icon: "disc", value: t.unique_songs, fmt: fmtInt, unit: "首",
+        lab: "听过曲目", sub: `占播放的 ${uniqueRatio}%` },
+      { icon: "calendar", value: data.range.active_days, fmt: fmtInt, unit: "天",
+        lab: "活跃天数",
         sub: streak && streak.days > 1 ? `最长连续 ${streak.days} 天` : "细水长流" },
     ];
     $("cards").innerHTML = items.map((it) => `
       <div class="card stat">
-        <div class="num">${it.num}<small>${it.unit}</small></div>
+        <div class="icon">${STAT_ICONS[it.icon]}</div>
+        <div class="num"><span class="v">${it.fmt(0)}</span><small>${it.unit}</small></div>
         <div class="lab">${it.lab}</div>
         <div class="sub">${it.sub}</div>
       </div>`).join("");
+    [...$("cards").querySelectorAll(".stat .v")].forEach((el, i) =>
+      setTimeout(() => countUp(el, items[i].value, items[i].fmt), 150 + i * 120));
   }
 
   /* ---- 每日趋势（SVG） ---- */
-  function renderDaily(daily) {
+  function niceStep(maxSec) {
+    const steps = [1800, 3600, 7200, 14400, 21600, 28800, 43200, 86400];
+    return steps.find((s) => maxSec / s <= 4) || Math.ceil(maxSec / 3600 / 4) * 3600;
+  }
+  const fmtTick = (s) => (s >= 3600 ? `${s / 3600}h` : `${Math.round(s / 60)}m`);
+
+  function renderDaily(daily, animate) {
     const wrap = $("daily-chart");
-    const W = Math.max(320, wrap.clientWidth - 12), H = 232, padT = 18, padB = 30, padX = 6;
+    const padL = 34, padX = 6;
+    const W = Math.max(320, wrap.clientWidth - 12), H = 232, padT = 20, padB = 30;
     const n = daily.length;
     const max = Math.max(...daily.map((d) => d.seconds), 60);
-    const step = (W - padX * 2) / n;
-    const bw = Math.min(46, Math.max(6, step * 0.6));
+    const step = (W - padL - padX) / n;
+    const bw = Math.min(46, Math.max(6, step * 0.62));
     const base = H - padB;
+    const chartH = H - padT - padB;
     const labelEvery = Math.max(1, Math.ceil(n / 12));
 
     let s = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`;
     s += `<defs><linearGradient id="gradBar" x1="0" y1="0" x2="0" y2="1">
             <stop offset="0" stop-color="#9db8a6"/><stop offset="1" stop-color="#5e8098"/>
           </linearGradient></defs>`;
-    s += `<line x1="${padX}" y1="${base + .5}" x2="${W - padX}" y2="${base + .5}" stroke="#e6e1d3"/>`;
+
+    // 横向网格线
+    const tickStep = niceStep(max);
+    for (let t = tickStep; t <= max; t += tickStep) {
+      const y = base - t / max * chartH;
+      s += `<line class="gridline" x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padX}" y2="${y.toFixed(1)}"/>`;
+      s += `<text class="ylabel" x="${padL - 7}" y="${y.toFixed(1)}" dy=".35em">${fmtTick(t)}</text>`;
+    }
+    // 周末底色
+    daily.forEach((d, i) => {
+      const wd = new Date(d.date + "T00:00:00").getDay();
+      if (wd === 0 || wd === 6) {
+        s += `<rect x="${(padL + step * i).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}"
+                height="${chartH}" fill="rgba(201,154,91,.055)"/>`;
+      }
+    });
+    s += `<line x1="${padL}" y1="${base + .5}" x2="${W - padX}" y2="${base + .5}" stroke="#e6e1d3"/>`;
+
+    // 日均参考线
+    const total = daily.reduce((a, d) => a + d.seconds, 0);
+    const avg = n ? total / n : 0;
+    if (avg > 0) {
+      const y = base - avg / max * chartH;
+      s += `<line class="avgline" x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padX}" y2="${y.toFixed(1)}"/>`;
+      s += `<text class="avgtext" x="${W - padX - 2}" y="${(y - 4).toFixed(1)}">日均 ${fmtShort(avg)}</text>`;
+    }
 
     daily.forEach((d, i) => {
-      const h = Math.max(3, d.seconds / max * (H - padT - padB));
-      const x = padX + step * i + (step - bw) / 2;
+      const h = Math.max(3, d.seconds / max * chartH);
+      const x = padL + step * i + (step - bw) / 2;
       const y = base - h;
-      s += `<rect class="dbar" data-i="${i}" x="${x.toFixed(1)}" y="${y.toFixed(1)}"
-              width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="${Math.min(4, bw / 3).toFixed(1)}"/>`;
+      s += `<rect class="dbar${animate ? " anim" : ""}" data-i="${i}" x="${x.toFixed(1)}" y="${y.toFixed(1)}"
+              width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="${Math.min(4, bw / 3).toFixed(1)}"
+              ${animate ? `style="animation-delay:${i * 10}ms"` : ""}/>`;
       if (i % labelEvery === 0 || i === n - 1) {
         s += `<text class="xlabel" x="${(x + bw / 2).toFixed(1)}" y="${H - 10}">${d.date.slice(5)}</text>`;
       }
     });
     s += "</svg>";
     wrap.innerHTML = s;
+
+    $("daily-note").textContent =
+      `区间共 ${fmtDur(total)} · 单日峰值 ${fmtDur(max)} · 虚线为日均，阴影列是周末`;
 
     const tip = $("chart-tip");
     wrap.querySelectorAll(".dbar").forEach((rect) => {
@@ -324,28 +593,33 @@
     const max = list.length ? list[0].count : 1;
     $("top-songs").innerHTML = list.map((t, i) => `
       <li class="song-row">
-        <div class="rank ${i < 3 ? "top" : ""}">${i + 1}</div>
+        <div class="rank ${i < 3 ? "m" + (i + 1) : ""}">${i + 1}</div>
         <div class="song-main">
           <div class="song-title" title="${esc(t.title)}">${esc(t.title)}</div>
-          <div class="song-bar"><i style="width:${(t.count / max * 100).toFixed(1)}%"></i></div>
+          <div class="song-bar"><i data-w="${(t.count / max * 100).toFixed(1)}"></i></div>
           <div class="song-sub">首听 ${shortDate(t.first)} · 最近 ${shortDate(t.last)}</div>
         </div>
-        <div class="song-count">${t.count} 次</div>
+        <div class="song-count">${t.count}<small> 次</small></div>
       </li>`).join("");
+    animateSizes($("top-songs"), ".song-bar i", "width", (el) => el.dataset.w + "%");
   }
 
   /* ---- 一周节奏 ---- */
   function renderWeek(week) {
     const max = Math.max(...week.map((w) => w.seconds), 1);
+    const topIdx = week.reduce((a, w, i) => (w.seconds > week[a].seconds ? i : a), 0);
     $("week").innerHTML = week.map((w, i) => `
-      <div class="wcol ${i >= 5 ? "weekend" : ""}">
+      <div class="wcol ${i >= 5 ? "weekend" : ""} ${i === topIdx && w.seconds > 0 ? "max" : ""}">
         <div class="wval">${w.seconds > 0 ? fmtShort(w.seconds) : "—"}</div>
-        <div class="wzone"><div class="wbar" style="height:${Math.max(4, w.seconds / max * 100).toFixed(1)}%"></div></div>
+        <div class="wzone"><div class="wbar" data-h="${Math.max(4, w.seconds / max * 100).toFixed(1)}" style="height:4px"></div></div>
         <div class="wlabel">${w.label}</div>
       </div>`).join("");
+    animateSizes($("week"), ".wbar", "height", (el) => el.dataset.h + "%");
   }
 
   /* ---- 听歌时段 ---- */
+  const hourBand = (h) =>
+    h < 6 ? "b-night" : h < 12 ? "b-morning" : h < 18 ? "b-afternoon" : "b-evening";
   function renderHours(hourly) {
     const section = $("hours-section");
     if (!hourly || !hourly.known) { section.hidden = true; return; }
@@ -355,15 +629,23 @@
     const peak = plays.reduce((a, b) => (b.plays > a.plays ? b : a), plays[0]);
     const labeled = new Set([0, 6, 12, 18, 23]);
     $("hours").innerHTML = plays.map((p) =>
-      `<div class="hzone"><div class="hbar ${p.hour === peak.hour ? "peak" : ""}"
-        style="height:${Math.max(3, p.plays / max * 100).toFixed(1)}%"></div></div>`).join("");
+      `<div class="hzone"><div class="hbar ${hourBand(p.hour)} ${p.hour === peak.hour ? "peak" : ""}"
+        data-h="${Math.max(3, p.plays / max * 100).toFixed(1)}" style="height:3px"></div></div>`).join("");
     $("hour-labels").innerHTML = plays.map((p) =>
       `<div class="hl">${labeled.has(p.hour) ? p.hour + "点" : ""}</div>`).join("");
     $("hours-note").textContent =
-      `共 ${fmtInt(hourly.known)} 条记录带有时间信息，${peak.hour} 点是你最常按下播放的时刻。`;
+      `共 ${fmtInt(hourly.known)} 条记录带有时间信息，${peak.hour} 点是你最常按下播放的时刻。颜色按夜/晨/午/晚分色。`;
+    animateSizes($("hours"), ".hbar", "height", (el) => el.dataset.h + "%");
   }
 
   /* ---- 来源分布 ---- */
+  const PLAT_COLORS = {
+    local:   ["#b89a5e", "#dcc79a"],
+    qq:      ["#2fae6d", "#8fd6b2"],
+    wy:      ["#c0504d", "#e09a8f"],
+    bili:    ["#d0709c", "#efb8cf"],
+    unknown: ["#a9a394", "#d3cbb6"],
+  };
   function renderPlatforms(platforms) {
     const section = $("platforms-section");
     const visible = (platforms || []).filter((p) => p.plays > 0);
@@ -372,12 +654,18 @@
     }
     section.hidden = false;
     const max = Math.max(...visible.map((p) => p.plays), 1);
-    $("platforms").innerHTML = visible.map((p) => `
+    $("platforms").innerHTML = visible.map((p) => {
+      const [c1, c2] = PLAT_COLORS[p.key] || PLAT_COLORS.unknown;
+      const w = Math.max(1.2, p.plays / max * 100).toFixed(1);
+      return `
       <li class="plat-row">
-        <div class="plat-name">${esc(p.label)}</div>
-        <div class="plat-bar"><i style="width:${(p.plays / max * 100).toFixed(1)}%"></i></div>
+        <div class="plat-name"><span class="plat-dot" style="background:${c1}"></span>${esc(p.label)}</div>
+        <div class="plat-bar"><i data-w="${w}"
+          style="background:linear-gradient(to right,${c1},${c2})"></i></div>
         <div class="plat-count">${fmtInt(p.plays)} 次</div>
-      </li>`).join("");
+      </li>`;
+    }).join("");
+    animateSizes($("platforms"), ".plat-bar i", "width", (el) => el.dataset.w + "%");
   }
 
   /* ---- 声源与小记 ---- */
@@ -385,8 +673,12 @@
     const section = $(sectionId);
     if (!list || !list.length) { section.hidden = true; return; }
     section.hidden = false;
-    $(wrapId).innerHTML = list.map((a) =>
-      `<span class="pill">${esc(a.name)}<b>×${a.count}</b></span>`).join("");
+    const max = Math.max(...list.map((a) => a.count), 1);
+    $(wrapId).innerHTML = list.map((a) => {
+      const size = (12.5 + Math.min(5.5, (a.count / max) * 5.5)).toFixed(1);
+      const weight = a.count / max > 0.55 ? 600 : 400;
+      return `<span class="pill" style="font-size:${size}px;font-weight:${weight}">${esc(a.name)}<b>×${a.count}</b></span>`;
+    }).join("");
   }
 
   function renderHighlights(data) {
@@ -425,7 +717,7 @@
     $("foot").textContent = `数据来源 ${data.source} · 生成于 ${data.generated_at} · 本地生成，未上传任何数据`;
     renderHero(data);
     renderCards(data);
-    renderDaily(data.daily);
+    renderDaily(data.daily, true);
     renderTop(data.top_songs);
     renderWeek(data.weekday);
     renderHours(data.hourly);
@@ -433,6 +725,7 @@
     renderPills(data.singers, "singers-section", "singers");
     renderPills(data.artists, "artists-section", "artists");
     renderHighlights(data);
+    reveal();
   }
 
   function showState(msg) {
@@ -460,8 +753,131 @@
   let resizeTimer;
   window.addEventListener("resize", () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => { if (DATA) renderDaily(DATA.daily); }, 160);
+    resizeTimer = setTimeout(() => { if (DATA) renderDaily(DATA.daily, false); }, 160);
   });
+
+  /* ---- 局域网同步 ---- */
+  const SYNC_ADDR_KEY = "report.sync.addr";
+
+  function readSavedAddr() {
+    try { return JSON.parse(localStorage.getItem(SYNC_ADDR_KEY)) || {}; }
+    catch (err) { return {}; }
+  }
+  function saveAddr(host, port) {
+    try { localStorage.setItem(SYNC_ADDR_KEY, JSON.stringify({ host, port })); } catch (err) {}
+  }
+  function syncInputs() {
+    return { host: $("sync-host").value.trim(), port: $("sync-port").value.trim() || "8765" };
+  }
+  function setSyncMsg(text, cls) {
+    const el = $("sync-msg");
+    el.textContent = text;
+    el.className = "sync-msg" + (cls ? " " + cls : "");
+  }
+  function setSyncBusy(busy) {
+    ["sync-go", "sync-ping", "sync-clear"].forEach((id) => { $(id).disabled = busy; });
+  }
+  async function postSync(payload) {
+    const res = await fetch("/api/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return res.json();
+  }
+  async function refreshSyncInfo() {
+    $("sync-current").textContent = "";
+    try {
+      const info = await (await fetch("/api/sync/info")).json();
+      if (info.exists && info.totals) {
+        const meta = info.meta || {};
+        const from = meta.last_device ? `，上次来自 ${meta.last_device}（${meta.last_host}）` : "";
+        $("sync-current").textContent =
+          `已合并 ${info.totals.days} 天 · ${fmtInt(info.totals.songs)} 条播放记录` +
+          (meta.last_synced_at ? `，上次同步 ${meta.last_synced_at}` : "") + from +
+          `（存于 ${info.store}）`;
+      }
+    } catch (err) { /* 面板信息获取失败不打扰用户 */ }
+  }
+  async function runSync() {
+    const { host, port } = syncInputs();
+    if (!host) { setSyncMsg("请先填写局域网 IP", "err"); return; }
+    saveAddr(host, port);
+    setSyncBusy(true);
+    setSyncMsg(`正在从 ${host}:${port} 拉取…`);
+    try {
+      const data = await postSync({ host, port: Number(port) });
+      if (!data.ok) { setSyncMsg("✗ " + (data.error || "同步失败"), "err"); return; }
+      setSyncMsg(`♪ ${data.message}（远端 ${data.remote.days} 天 · ${fmtDur(data.remote.seconds)}；` +
+        `合并后 ${data.merged.days} 天 · ${fmtInt(data.merged.songs)} 条播放）`, "ok");
+      await refreshSyncInfo();
+      load();
+    } catch (err) {
+      setSyncMsg("✗ 无法连接报告服务器，请确认 server.py 正在运行", "err");
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+  async function runPing() {
+    const { host, port } = syncInputs();
+    if (!host) { setSyncMsg("请先填写局域网 IP", "err"); return; }
+    saveAddr(host, port);
+    setSyncBusy(true);
+    setSyncMsg(`正在检测 ${host}:${port} …`);
+    try {
+      const data = await postSync({ host, port: Number(port), probe: true });
+      setSyncMsg(data.ok ? `♪ 连通正常：${data.device}` : "✗ " + (data.error || "连接失败"),
+        data.ok ? "ok" : "err");
+    } catch (err) {
+      setSyncMsg("✗ 无法连接报告服务器", "err");
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+  async function runClear() {
+    if (!confirm("确定清除已同步的局域网数据吗？（不影响本机听歌记录）")) return;
+    setSyncBusy(true);
+    try {
+      const data = await postSync({ clear: true });
+      setSyncMsg(data.ok ? "♪ " + data.message : "✗ " + (data.error || "清除失败"),
+        data.ok ? "ok" : "err");
+      await refreshSyncInfo();
+      load();
+    } catch (err) {
+      setSyncMsg("✗ 操作失败", "err");
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+  function openSyncPanel(auto) {
+    $("sync-overlay").hidden = false;
+    const saved = readSavedAddr();
+    if (!$("sync-host").value) {
+      $("sync-host").value = saved.host || "";
+      if (!$("sync-port").value || $("sync-port").value === "8765") {
+        $("sync-port").value = saved.port || "8765";
+      }
+    }
+    refreshSyncInfo();
+    /* 一键：已保存过地址时，点按钮直接开始同步 */
+    if (auto && $("sync-host").value) { runSync(); }
+    else { $("sync-host").focus(); }
+  }
+  function closeSyncPanel() { $("sync-overlay").hidden = true; }
+
+  $("sync-open").addEventListener("click", () => openSyncPanel(true));
+  $("sync-close").addEventListener("click", closeSyncPanel);
+  $("sync-overlay").addEventListener("click", (ev) => {
+    if (ev.target === $("sync-overlay")) closeSyncPanel();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !$("sync-overlay").hidden) closeSyncPanel();
+  });
+  $("sync-go").addEventListener("click", runSync);
+  $("sync-ping").addEventListener("click", runPing);
+  $("sync-clear").addEventListener("click", runClear);
+  $("sync-host").addEventListener("keydown", (ev) => { if (ev.key === "Enter") runSync(); });
+  $("sync-port").addEventListener("keydown", (ev) => { if (ev.key === "Enter") runSync(); });
 
   load();
 </script>

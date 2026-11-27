@@ -16,8 +16,7 @@ from PIL import Image
 
 from .. import viz
 from ..anim import Ease, eval_ease
-from ..render import _tint
-from ..scene import Fill, Node, Scene, TextAlign, TextSpec
+from ..scene import Fill, Node, Scene, TextAlign
 from ..state import LyricLine, Track, line_index_at
 from . import (ParamTy, Schema, merged_bool, merged_num, merged_str,
                parse_color)
@@ -62,10 +61,10 @@ class _Glyph:
 
     def __init__(self, ch, x, cy, t, left):
         self.ch = ch
-        self.x = x          # 墨迹左缘
+        self.x = x          # 前进框左缘
         self.cy = cy        # 行中心
         self.t = t          # 弹出时刻 ms；空格为 None
-        self.left = left    # tile 内墨迹左偏移
+        self.left = left    # 左偏移，DirectWrite 下恒为 0
 
 
 class _Laid:
@@ -99,8 +98,6 @@ class BeatPulse:
         self.exits: list[tuple[_Laid, float]] = []
         self._laid: _Laid | None = None
         self._metrics: dict = {}
-        self._glow_key = None
-        self._glows: tuple = ()
         self._ctx: Scene | None = None
 
     # ---------- 歌词时序 ----------
@@ -125,12 +122,7 @@ class BeatPulse:
 
     # ---------- 排版 ----------
 
-    def _glyph_tile(self, r, ch: str, fs: float, color):
-        spec = TextSpec(ch, fs, self.p.font_family, color, TextAlign.Left,
-                        self.p.weight)
-        return r.layouter.raster(spec, fs * 1.7, fs * 1.5)
-
-    def _metric(self, r, ch: str, fs: float):
+    def _metric(self, canvas, ch: str, fs: float):
         key = (ch, int(fs * 10))
         m = self._metrics.get(key)
         if m is not None:
@@ -138,15 +130,14 @@ class BeatPulse:
         if ch.isspace():
             m = (0, fs * 0.3)
         else:
-            tile = self._glyph_tile(r, ch, fs, self.p.color)
-            box = tile.getchannel("A").getbbox() if tile is not None else None
-            m = (box[0], box[2] - box[0]) if box else (0, fs * 0.3)
+            adv = canvas.text_width(ch, fs, self.p.font_family, self.p.weight)
+            m = (0, adv if adv > 0 else fs * 0.3)
         if len(self._metrics) > 2000:
             self._metrics.clear()
         self._metrics[key] = m
         return m
 
-    def _layout(self, r, s: float) -> _Laid | None:
+    def _layout(self, canvas, s: float) -> _Laid | None:
         text, start, dur = self._line_info(self.cur_idx)
         fs = self.p.font_size * s
         key = (self.cur_idx, text, int(fs * 10), int(self.w * s))
@@ -159,7 +150,7 @@ class BeatPulse:
         widths = [0.0]
 
         def push(ch):
-            left, adv = self._metric(r, ch, fs)
+            left, adv = self._metric(canvas, ch, fs)
             rows[-1].append((ch, left, adv))
             widths[-1] += adv + sp
 
@@ -168,12 +159,12 @@ class BeatPulse:
                 if rows[-1]:
                     push(" ")
                 continue
-            tw = sum(self._metric(r, c, fs)[1] + sp for c in tok)
+            tw = sum(self._metric(canvas, c, fs)[1] + sp for c in tok)
             if rows[-1] and widths[-1] + tw > max_w:
                 rows.append([])
                 widths.append(0.0)
             for c in tok:
-                if rows[-1] and widths[-1] + self._metric(r, c, fs)[1] > max_w:
+                if rows[-1] and widths[-1] + self._metric(canvas, c, fs)[1] > max_w:
                     rows.append([])
                     widths.append(0.0)
                 push(c)
@@ -213,74 +204,48 @@ class BeatPulse:
 
     # ---------- 绘制 ----------
 
-    def _draw_glyph(self, r, frame, g: _Glyph, fs, gx, gy, sc, a, heat):
+    def _draw_glyph(self, canvas, g: _Glyph, fs, gx, gy, sc, a, heat):
         if a <= 0.004:
             return
-        tile = self._glyph_tile(r, g.ch, fs, self.p.color)
-        if tile is None:
-            return
-        hot = self._glyph_tile(r, g.ch, fs, self.accent) if heat > 0.01 else None
-        tw, th = tile.size
-        if abs(sc - 1.0) > 0.01:
-            nw, nh = max(1, int(tw * sc)), max(1, int(th * sc))
-            tile = tile.resize((nw, nh), Image.BILINEAR)
-            if hot is not None:
-                hot = hot.resize((nw, nh), Image.BILINEAR)
-        else:
-            nw, nh = tw, th
-        _, adv = self._metric(r, g.ch, fs)
-        px = int(gx - (g.left + adv / 2.0) * sc)
-        py = int(gy - nh / 2.0)
-        r._paste_with_alpha(frame, _tint(tile, 0, 0, 0), px,
-                            int(py + 2 * fs / 64.0), 0.4 * a)
-        r._paste_with_alpha(frame, tile, px, py, a)
-        if hot is not None:
-            r._paste_with_alpha(frame, hot, px, py, a * heat)
+        _, adv = self._metric(canvas, g.ch, fs)
+        bw, bh = max(adv * 2.0, fs), fs * 1.5
+        bx, by = gx - bw / 2.0, gy - bh / 2.0
+        fam, wt = self.p.font_family, self.p.weight
+        canvas.draw_text(g.ch, bx, by, bw, bh, fs, fam, wt, self.p.color, a,
+                         TextAlign.Center, scale=sc,
+                         shadow=(2 * fs / 64.0, 0.4))
+        if heat > 0.01:
+            canvas.draw_text(g.ch, bx, by, bw, bh, fs, fam, wt, self.accent,
+                             a * heat, TextAlign.Center, scale=sc)
 
-    def _glyph_center(self, r, g: _Glyph, fs):
-        _, adv = self._metric(r, g.ch, fs)
+    def _glyph_center(self, canvas, g: _Glyph, fs):
+        _, adv = self._metric(canvas, g.ch, fs)
         return g.x + adv / 2.0, g.cy, adv
 
-    def _ensure_glows(self, s: float):
-        size = max(32, int(self.h * s * self.p.glow_size))
-        key = (tuple(self.accent), size)
-        if key == self._glow_key:
-            return
-        self._glow_key = key
-        a = viz.glow_sprite(self.accent, 256).resize((size, size),
-                                                     Image.BILINEAR)
-        b = viz.glow_sprite(viz.shift_hue(self.accent, 0.12), 256).resize(
-            (size, size), Image.BILINEAR)
-        self._glows = (a, b)
-
-    def _draw_glows(self, frame, s, alpha):
-        if self.p.glow <= 0.001 or not self._glows:
+    def _draw_glows(self, canvas, s, alpha):
+        if self.p.glow <= 0.001:
             return
         au = self._ctx.audio if self._ctx is not None else None
         bass = au.bass if au else 0.0
         pulse = au.pulse if au else 0.0
         level = self.p.glow * (0.32 + 0.68 * bass) + 0.3 * pulse
         level = min(1.0, level) * alpha * self._dim()
-        W, H = frame.size
+        W, H = canvas.size
+        rad = max(32, int(self.h * s * self.p.glow_size)) / 2.0
         c = self.clock
         spots = ((0.30 + 0.05 * math.sin(c * 0.00021),
                   0.42 + 0.06 * math.cos(c * 0.00017)),
                  (0.70 + 0.05 * math.cos(c * 0.00019),
                   0.60 + 0.05 * math.sin(c * 0.00023)))
-        for spr, (fx, fy) in zip(self._glows, spots):
-            m = spr.getchannel("A").point(lambda v: int(v * level))
-            layer = spr.copy()
-            layer.putalpha(m)
-            sw_, sh_ = layer.size
-            viz.paste_layer(frame, layer, int(W * fx - sw_ / 2),
-                            int(H * fy - sh_ / 2))
+        colors = (self.accent, viz.shift_hue(self.accent, 0.12))
+        for col, (fx, fy) in zip(colors, spots):
+            canvas.fill_glow(W * fx, H * fy, rad, rad, col, level)
 
     def _dim(self) -> float:
         return self.p.paused_opacity if self.paused else 1.0
 
-    def _draw(self, r, frame, x0, y0, w, h, s, alpha):
-        self._ensure_glows(s)
-        self._draw_glows(frame, s, alpha)
+    def _draw(self, r, canvas, x0, y0, w, h, s, alpha):
+        self._draw_glows(canvas, s, alpha)
         fs = self.p.font_size * s
         au = self._ctx.audio if self._ctx is not None else None
         pulse = au.pulse if au else 0.0
@@ -294,11 +259,11 @@ class BeatPulse:
             for g in laid.glyphs:
                 if g.t is None:
                     continue
-                gx, gy, _ = self._glyph_center(r, g, fs)
-                self._draw_glyph(r, frame, g, fs, gx,
+                gx, gy, _ = self._glyph_center(canvas, g, fs)
+                self._draw_glyph(canvas, g, fs, gx,
                                  gy - ee * fs * 0.9, 1.0 - 0.12 * ee, a, 0.0)
 
-        laid = self._layout(r, s)
+        laid = self._layout(canvas, s)
         if laid is None:
             return
         line_sc = 1.0 + pulse * self.p.beat_scale
@@ -314,25 +279,23 @@ class BeatPulse:
             rise = (1.0 - eval_ease(Ease.OutCubic, p)) * self.p.rise * fs
             heat = max(0.0, min(1.0, 1.0 - (dt - self.p.pop_ms * 0.4) / HEAT_MS))
             heat = max(heat, pulse * 0.22)
-            gx, gy, _ = self._glyph_center(r, g, fs)
+            gx, gy, _ = self._glyph_center(canvas, g, fs)
             gx = laid.cx + (gx - laid.cx) * line_sc
             gy = laid.cy + (gy - laid.cy) * line_sc + rise
-            self._draw_glyph(r, frame, g, fs, gx, gy, sc, a, heat)
+            self._draw_glyph(canvas, g, fs, gx, gy, sc, a, heat)
 
         if self.p.show_next:
             nt = self._next_text()
             if nt:
                 k = min(1.0, (self.clock - self.next_since) / NEXT_FADE_MS)
                 nfs = fs * self.p.next_scale
-                spec = TextSpec(nt, nfs, self.p.font_family, self.p.color,
-                                TextAlign.Center, 400)
-                bw, bh = frame.size[0] * self.p.max_width, nfs * 1.8
-                tile = r.layouter.raster(spec, bw, bh)
-                if tile is not None:
-                    ty = laid.bottom + fs * 0.35 + (1.0 - k) * nfs * 0.6
-                    r._paste_with_alpha(frame, tile,
-                                        int((frame.size[0] - bw) / 2),
-                                        int(ty), self.p.next_opacity * k * dim)
+                W = canvas.size[0]
+                bw, bh = W * self.p.max_width, nfs * 1.8
+                ty = laid.bottom + fs * 0.35 + (1.0 - k) * nfs * 0.6
+                canvas.draw_text(nt, (W - bw) / 2.0, ty, bw, bh, nfs,
+                                 self.p.font_family, 400, self.p.color,
+                                 self.p.next_opacity * k * dim,
+                                 TextAlign.Center)
 
     # ---------- Effect 接口 ----------
 

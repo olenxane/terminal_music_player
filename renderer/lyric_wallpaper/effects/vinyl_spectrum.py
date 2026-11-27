@@ -21,7 +21,6 @@ from ._lyric_pair import LyricCfg, LyricPair, schema_items
 
 ID_BG = "bg"
 ID_DRAW = "vinyl_draw"
-ROT_STEPS = 180
 
 
 class Params:
@@ -60,9 +59,6 @@ class VinylSpectrum:
         self.spin = 1.0           # 0..1 转速系数，暂停时缓停
         self.ripples: list[float] = []
         self._last_beat = 0
-        self._disc_key = None
-        self._disc: Image.Image | None = None
-        self._rot_cache: dict[int, Image.Image] = {}
         self._ctx: Scene | None = None
 
     # ---------- 唱片 ----------
@@ -123,30 +119,19 @@ class VinylSpectrum:
                                                          Image.LANCZOS)))
         return disc
 
-    def _rotated_disc(self, size: int) -> Image.Image:
-        key = (id(self.cover), size, tuple(self.accent))
-        if key != self._disc_key:
-            self._disc_key = key
-            self._disc = self._build_disc(size)
-            self._rot_cache.clear()
-        step = int(self.angle / (360.0 / ROT_STEPS)) % ROT_STEPS
-        img = self._rot_cache.get(step)
-        if img is None:
-            img = self._disc.rotate(-step * 360.0 / ROT_STEPS,
-                                    Image.BICUBIC)
-            if len(self._rot_cache) >= ROT_STEPS:
-                self._rot_cache.clear()
-            self._rot_cache[step] = img
-        return img
+    def _disc_bitmap(self, canvas, size: int):
+        key = ("vinyl_disc", id(self.cover), size, tuple(self.accent),
+               self.p.label_ratio)
+        return canvas.bitmap(key, lambda: self._build_disc(size))
 
     # ---------- 绘制 ----------
 
-    def _draw(self, r, frame, x0, y0, w, h, s, alpha):
+    def _draw(self, r, canvas, x0, y0, w, h, s, alpha):
         au = self._ctx.audio if self._ctx is not None else None
         bands = au.bands if au else []
         bass = au.bass if au else 0.0
         pulse = au.pulse if au else 0.0
-        W, H = frame.size
+        W, H = canvas.size
         cx, cy = W / 2.0, H * self.p.center_y
         size = self._disc_px(s)
         base_r = size / 2.0
@@ -156,41 +141,31 @@ class VinylSpectrum:
                  ring_col,
                  viz.lerp_color(ring_col, [1, 1, 1, 1], 0.55)]
 
-        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         if self.p.ripple:
-            dr = ImageDraw.Draw(layer)
             for age in self.ripples:
                 t = age / 900.0
                 rr = base_r * (1.02 + 0.55 * t)
                 a = (1.0 - t) ** 2 * 0.45 * alpha
-                dr.ellipse((cx - rr, cy - rr, cx + rr, cy + rr),
-                           outline=viz.rgba255(ring_col, a),
-                           width=max(1, int(3 * s * (1.0 - t) + 1)))
+                canvas.draw_ellipse(cx, cy, rr, rr, ring_col,
+                                    max(1.0, 3 * s * (1.0 - t) + 1), a)
         if bands:
-            viz.draw_ring(layer, cx, cy, base_r * zoom * 1.04,
+            viz.draw_ring(canvas, cx, cy, base_r * zoom * 1.04,
                           base_r * self.p.ring_length, bands,
                           self.p.ring_bars, self.p.ring_width * s, stops,
                           self.p.ring_opacity * alpha,
                           rotate=math.radians(self.angle * 0.15))
-        frame.alpha_composite(layer)
 
-        disc = self._rotated_disc(size)
-        if abs(zoom - 1.0) > 0.003:
-            zs = max(8, int(size * zoom))
-            disc = disc.resize((zs, zs), Image.BILINEAR)
-        dw = disc.size[0]
         # 投影
-        sh_r = dw / 2.0
-        shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ImageDraw.Draw(shadow).ellipse(
-            (cx - sh_r, cy - sh_r + 10 * s, cx + sh_r, cy + sh_r + 10 * s),
-            fill=(0, 0, 0, int(90 * alpha)))
-        frame.alpha_composite(shadow)
-        if alpha < 0.999:
-            a = disc.getchannel("A").point(lambda v: int(v * alpha))
-            disc = disc.copy()
-            disc.putalpha(a)
-        viz.paste_layer(frame, disc, int(cx - dw / 2), int(cy - dw / 2))
+        sh_r = base_r * zoom
+        canvas.fill_ellipse(cx, cy + 10 * s, sh_r, sh_r, (0.0, 0.0, 0.0, 1.0),
+                            90 / 255.0 * alpha)
+        disc = self._disc_bitmap(canvas, size)
+        if abs(zoom - 1.0) <= 0.003:
+            zoom = 1.0
+        pushed = canvas.push_scale_rotate(zoom, self.angle, cx, cy)
+        canvas.draw_bitmap(disc, cx - base_r, cy - base_r, size, size, alpha)
+        if pushed:
+            canvas.pop()
 
     # ---------- 歌词 ----------
 
@@ -253,7 +228,6 @@ class VinylSpectrum:
         p.lyric_gap = clamp(num("lyric.gap"), 0.0, 0.5)
         self.p = p
         self.lyr.cfg = LyricCfg(merged)
-        self._disc_key = None
         return True
 
     def _layout_static(self, ctx: Scene):

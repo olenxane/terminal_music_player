@@ -13,10 +13,10 @@ equalizer:
   bands:
     31Hz: 0
     62Hz: 0
-    125Hz: 0
+    125Hz: 1
     250Hz: -1
     500Hz: -2
-    1kHz: 0
+    1kHz: 1
     2kHz: 1
     4kHz: 0
     8kHz: -1
@@ -327,7 +327,7 @@ playback:
   fade_ms: 150
   playlist_mode: shuffle
   ui_fps: 24
-  ui_width: 160
+  ui_width: 0
   marquee:
     enabled: true
     hold_secs: 5.0
@@ -352,7 +352,7 @@ dsp:
     threshold_db: -0.5
     release_ms: 150.0
   exciter:
-    enabled: true
+    enabled: false
     freq_hz: 3500.0
     mix: 0.15
   widener:
@@ -380,13 +380,8 @@ keybindings:
   dir_setup: u
   exciter: e
   widener: w
-
-# 歌词壁纸渲染器（lyric-wallpaper.exe）IPC 桥
 lyrics_rpc_port: 29717
 lyrics_wallpaper_enabled: true
-
-# 主程序托盘（仅 Windows）：管理歌词壁纸/窗口渲染器子进程 + 常用参数
 tray:
   enabled: true
-# TUI 镜像端口：窗口渲染器 --attach 外壳模式读取播放器输出流
 ui_mirror_port: 29718

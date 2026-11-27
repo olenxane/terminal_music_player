@@ -1,8 +1,10 @@
-"""主程序系统托盘（仅 Windows）：管理渲染器子进程 + 常用参数调节。
+"""主程序系统托盘（仅 Windows）：播放控制 + 管理渲染器子进程 + 常用参数调节。
 
 独立守护线程持有 message-only 窗口 + 托盘图标；菜单每次右键按当前
-状态重建。所有子进程（壁纸渲染器 / 窗口渲染器 / 各面板）由托盘拉起、
-由托盘关闭；播放器退出时统一切换清理（stop_children）。
+状态重建。播放控制命令经 on_command 回调交回主程序，由主循环队列
+执行（播放状态只在主线程修改）。所有子进程（壁纸渲染器 / 窗口渲染
+器 / 各面板）由托盘拉起、由托盘关闭；播放器正常退出时统一清理
+（stop_children），异常退出时由 KILL_ON_JOB_CLOSE 的 Job 对象兜底结束。
 
 调节「壁纸参数」直接改 renderer/lyric_wallpaper/lyrics_theme.json，
 渲染器靠 mtime 热重载（≤1s 生效）。
@@ -52,9 +54,23 @@ ID_FONT_PLUS = 30
 ID_FONT_MINUS = 31
 ID_PAUSED_DIM = 32
 ID_EXIT = 40
+ID_PLAY_PAUSE = 50
+ID_PREV = 51
+ID_NEXT = 52
+ID_VOL_UP = 53
+ID_VOL_DOWN = 54
+
+# 播放控制菜单项 → 发给主程序的命令串（on_command 回调 → 主循环队列执行）
+PLAYBACK_COMMANDS = {
+    ID_PLAY_PAUSE: "play_pause",
+    ID_PREV: "prev",
+    ID_NEXT: "next",
+    ID_VOL_UP: "vol_up",
+    ID_VOL_DOWN: "vol_down",
+}
 
 EFFECTS = ["cover_fade", "list_scroll", "stack_flip", "beat_pulse",
-           "vinyl_spectrum", "aurora_wave", "starfield"]
+           "vinyl_spectrum", "aurora_wave", "starfield", "kinetic_type"]
 OPACITIES = [0.25, 0.5, 0.75, 1.0]
 
 CREATE_NO_WINDOW = 0x08000000
@@ -106,11 +122,17 @@ def _make_hicon(size: int = 32) -> int:
 class TrayController:
     """app.py 持有；start() 起守护线程，stop()/stop_children() 在退出时调用。"""
 
-    def __init__(self, tray_cfg: dict | None = None, on_quit=None):
+    def __init__(self, tray_cfg: dict | None = None, on_quit=None,
+                 on_command=None, state_fn=None):
         tray_cfg = tray_cfg or {}
         self._enabled = bool(tray_cfg.get("enabled", True))
         # 只通知主循环退出，清理由 app 的退出流程统一完成
         self._on_quit = on_quit
+        # 播放控制：on_command(cmd) 把命令交回主程序（主循环队列执行）；
+        # state_fn() 返回 (状态名, 音量) 供菜单动态标签，托盘线程只读。
+        # 注意存回调的名字不能叫 _on_command——会遮蔽同名分发方法
+        self._cmd_cb = on_command
+        self._state_fn = state_fn
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
         self._tid = 0
@@ -123,6 +145,7 @@ class TrayController:
         self._winrenderer: subprocess.Popen | None = None
         self._panel: subprocess.Popen | None = None
         self._hicon = 0
+        self._job = 0
 
     # ---------- 生命周期 ----------
 
@@ -184,9 +207,45 @@ class TrayController:
         except Exception as e:
             print(f"[tray] 启动失败 {argv}: {e}", flush=True)
             return None
+        self._bind_to_job(p)
         with self._children_lock:
             self._children.append(p)
         return p
+
+    def _ensure_job(self) -> int:
+        """懒创建 KILL_ON_JOB_CLOSE 的 Job；句柄不关闭，随播放器进程退出由系统回收。"""
+        if self._job:
+            return self._job
+        job = w.kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return 0
+        info = w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = w.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not w.kernel32.SetInformationJobObject(
+                job, w.JobObjectExtendedLimitInformation,
+                ctypes.byref(info), ctypes.sizeof(info)):
+            w.kernel32.CloseHandle(job)
+            return 0
+        self._job = job
+        return job
+
+    def _bind_to_job(self, p: subprocess.Popen) -> None:
+        """子进程挂进 Job：播放器被强杀或终端被关时，系统会一并结束它们。"""
+        job = self._ensure_job()
+        if not job:
+            print("[tray] 创建 Job 失败，子进程不会随播放器异常退出而结束",
+                  flush=True)
+            return
+        h = w.kernel32.OpenProcess(
+            w.PROCESS_SET_QUOTA | w.PROCESS_TERMINATE, False, p.pid)
+        if not h:
+            return
+        try:
+            if not w.kernel32.AssignProcessToJobObject(job, h):
+                print(f"[tray] 子进程 {p.pid} 加入 Job 失败 "
+                      f"err={ctypes.GetLastError()}", flush=True)
+        finally:
+            w.kernel32.CloseHandle(h)
 
     @staticmethod
     def _alive(p: subprocess.Popen | None) -> bool:
@@ -248,6 +307,25 @@ class TrayController:
     def _open_gui_config(self):
         self._spawn([sys.executable, "configure_gui.py"],
                     PROJECT_ROOT, "configure_gui.log")
+
+    # ---------- 播放控制（命令发回主程序，主循环线程执行） ----------
+
+    def _playback_state(self):
+        """读播放器状态/音量供菜单标签；未接入或读取失败时给安全默认。"""
+        if self._state_fn is None:
+            return ("STOPPED", 1.0)
+        try:
+            return self._state_fn()
+        except Exception:
+            return ("STOPPED", 1.0)
+
+    def _emit_command(self, cmd: str):
+        if self._cmd_cb is None:
+            return
+        try:
+            self._cmd_cb(cmd)
+        except Exception:
+            pass
 
     # ---------- 壁纸参数（直接改 lyrics_theme.json） ----------
 
@@ -371,6 +449,19 @@ class TrayController:
         wallpaper_on = self._wallpaper_running()
         winrenderer_on = self._alive(self._winrenderer)
 
+        # 播放控制（最常用，放最上面；标签按当前播放状态/音量重建）
+        state_name, volume = self._playback_state()
+        w.user32.AppendMenuW(menu, MF, ID_PLAY_PAUSE,
+                             "⏸ 暂停" if state_name == "PLAYING" else "▶ 播放")
+        w.user32.AppendMenuW(menu, MF, ID_PREV, "⏮ 上一首")
+        w.user32.AppendMenuW(menu, MF, ID_NEXT, "⏭ 下一首")
+        vol_menu = w.user32.CreatePopupMenu()
+        w.user32.AppendMenuW(vol_menu, MF, ID_VOL_UP, "增大 +5%")
+        w.user32.AppendMenuW(vol_menu, MF, ID_VOL_DOWN, "减小 -5%")
+        w.user32.AppendMenuW(menu, w.MF_POPUP, vol_menu,
+                             f"音量（当前 {int(volume * 100)}%）")
+        w.user32.AppendMenuW(menu, w.MF_SEPARATOR, 0, None)
+
         w.user32.AppendMenuW(
             menu, MF | (w.MF_CHECKED if wallpaper_on else 0),
             ID_WALLPAPER_TOGGLE, "歌词壁纸渲染器")
@@ -446,5 +537,7 @@ class TrayController:
             self._bump_font(-2.0)
         elif cmd == ID_PAUSED_DIM:
             self._toggle_paused_dim()
+        elif cmd in PLAYBACK_COMMANDS:
+            self._emit_command(PLAYBACK_COMMANDS[cmd])
         elif cmd == ID_EXIT and self._on_quit is not None:
             self._on_quit()

@@ -1,13 +1,13 @@
 {
   "global": {
-    "fps_cap": 30,
+    "fps_cap": 60,
     "surface_scale": 1,
     "opacity": 1,
     "visibility_fade_ms": 400,
     "paused_opacity": 0.6,
     "spectrum_bar": {
       "enabled": true,
-      "height": 70,
+      "height": 520,
       "bars": 64,
       "gap": 0.35,
       "opacity": 0.75,
@@ -23,6 +23,7 @@
       "max_size": 420,
       "corner_radius": 10,
       "shadow": true,
+      "x_offset": 0,
       "y_offset": -0.04
     },
     "background": {
@@ -55,10 +56,11 @@
   },
   "list_scroll": {
     "cover": {
-      "max_size": 380,
+      "max_size": 460,
       "fill": 0.62,
       "corner_radius": 12,
       "shadow": true,
+      "x_offset": 0.08,
       "y_offset": -0.04
     },
     "background": {
@@ -69,7 +71,7 @@
     },
     "lyric": {
       "font_family": "auto",
-      "font_size": 36,
+      "font_size": 44.0,
       "cur_scale": 1.35,
       "color": "#FFFFFF",
       "cur_weight": 700,
@@ -160,6 +162,47 @@
       "empty_text": "纯音乐 · 请欣赏"
     }
   },
+  "kinetic_type": {
+    "background": {
+      "color": "#000000"
+    },
+    "lyric": {
+      "font_family": "auto",
+      "font_size": 96,
+      "color": "#FFFFFF",
+      "accent_color": "#D01212",
+      "weight": 800,
+      "col_x": 0.22,
+      "max_width": 0.46,
+      "anchor_y": 0.62,
+      "small_scale": 0.5,
+      "small_chance": 0.4,
+      "line_gap": 1.12,
+      "red_chance": 0.5,
+      "dim_step": 0.0,
+      "enter_ms": 260,
+      "scroll_ms": 260,
+      "advance_ms": 0,
+      "paused_opacity": 0.6,
+      "empty_text": "纯音乐 · 请欣赏"
+    },
+    "side": {
+      "stack_rows": 5,
+      "flip_ms": 650,
+      "length": 0.85,
+      "max_scale": 3.0,
+      "gap": 0.03,
+      "center_y": 0.48
+    },
+    "camera": {
+      "enabled": true,
+      "min": 0.93,
+      "max": 1.1,
+      "ease_ms": 280,
+      "center_x": 0.5,
+      "center_y": 0.44
+    }
+  },
   "vinyl_spectrum": {
     "background": {
       "blur_radius": 60,
@@ -245,6 +288,28 @@
       "color": "#FFFFFF",
       "cur_weight": 700,
       "center_y": 0.5,
+      "next_opacity": 0.5,
+      "next_scale": 0.72,
+      "fade_ms": 450,
+      "advance_ms": 0,
+      "paused_opacity": 0.6,
+      "empty_text": "纯音乐 · 请欣赏"
+    }
+  },
+  "video_wallpaper": {
+    "video": {
+      "path": "",
+      "ffmpeg_path": "",
+      "loop": true,
+      "lyric_enabled": true,
+      "dim": 0.25,
+      "fps": 0
+    },
+    "lyric": {
+      "font_family": "auto",
+      "font_size": 38,
+      "color": "#FFFFFF",
+      "cur_weight": 700,
       "next_opacity": 0.5,
       "next_scale": 0.72,
       "fade_ms": 450,

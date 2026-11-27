@@ -1,6 +1,7 @@
 """在线音乐管理器：封装QQ音乐（异步）、网易云音乐（同步）和哔哩哔哩（异步）API"""
 from __future__ import annotations
 import asyncio
+import concurrent.futures
 import os
 import re
 import sys
@@ -116,14 +117,51 @@ class AsyncRunner:
     """在后台线程中运行 asyncio 事件循环，供同步代码调用异步函数"""
 
     def __init__(self):
-        self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
-        self._thread.start()
+        self._loop, self._thread = self._new_loop()
+        # 连续超时说明 loop 里挂着不可取消的协程（网络黑洞/库内死锁），
+        # 不重建的话后续所有调用都会跟着超时
+        self._timeout_streak = 0
+        self._rebuild_lock = threading.Lock()
 
-    def run(self, coro):
-        """阻塞执行 async 协程，返回结果"""
-        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
-        return future.result()
+    @staticmethod
+    def _new_loop():
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True,
+                                  name="online-asyncio")
+        thread.start()
+        return loop, thread
+
+    def run(self, coro, timeout: float = 20.0):
+        """阻塞执行 async 协程，返回结果。
+
+        future.result() 裸等会在协程挂死时把调用线程永久卡住（主线程调用即
+        UI 永久卡死），必须带超时；连续超时说明事件循环已被拖垮，重建循环
+        线程自愈（挂死协程随旧线程一起废弃）。
+        """
+        loop = self._loop
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            result = future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            self._timeout_streak += 1
+            if self._timeout_streak >= 2:
+                self._rebuild_loop(loop)
+            raise RuntimeError(f"在线操作超时（{timeout:.0f} 秒）") from None
+        self._timeout_streak = 0
+        return result
+
+    def _rebuild_loop(self, stale_loop):
+        """停掉挂死的循环线程并另起一个；stale_loop 身份比对防并发双重建。"""
+        with self._rebuild_lock:
+            if self._loop is not stale_loop:
+                return
+            try:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+            except RuntimeError:
+                pass  # 循环已停
+            self._loop, self._thread = self._new_loop()
+            self._timeout_streak = 0
 
     def shutdown(self):
         try:

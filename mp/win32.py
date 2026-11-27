@@ -113,5 +113,47 @@ kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
 kernel32.TerminateProcess.restype = wt.BOOL
 kernel32.CloseHandle.argtypes = [wt.HANDLE]
 
+# Job 对象：播放器持有唯一句柄，进程以任何方式退出时系统关闭句柄并结束全部子进程
+JobObjectExtendedLimitInformation = 9
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+PROCESS_SET_QUOTA = 0x0100
+PROCESS_TERMINATE = 0x0001
+
+
+class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wt.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wt.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wt.DWORD),
+                ("SchedulingClass", wt.DWORD)]
+
+
+class IO_COUNTERS(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_uint64) for n in (
+        "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+        "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+
+class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+
+kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wt.LPCWSTR]
+kernel32.CreateJobObjectW.restype = wt.HANDLE
+kernel32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int,
+                                             ctypes.c_void_p, wt.DWORD]
+kernel32.SetInformationJobObject.restype = wt.BOOL
+kernel32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+kernel32.AssignProcessToJobObject.restype = wt.BOOL
+
 shell32.Shell_NotifyIconW.argtypes = [wt.DWORD,
                                       ctypes.POINTER(NOTIFYICONDATAW)]

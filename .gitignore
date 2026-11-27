@@ -44,3 +44,19 @@ linux/
 # report/ 仅保留 server.py 与 index.html（已追踪）
 tests/
 renderer/test_smoke.py
+
+# Android 客户端（不进仓库）
+terminal-music-player-android/
+
+# 运行时数据
+stats_remote.json
+
+# 临时产物
+nul
+tmp.bat
+.bawcode/
+.agg_tmp/
+
+# 渲染器测试与基准（不进仓库）
+renderer/lyric_wallpaper/test_*.py
+renderer/lyric_wallpaper/bench_live.py

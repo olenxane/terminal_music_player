@@ -25,7 +25,11 @@ class GlobalCfg:
                  "visibility_fade_ms", "paused_opacity")
 
     def __init__(self, d: dict):
-        self.fps_cap = int(d.get("fps_cap", 30) or 30)
+        try:
+            fps = int(float(d.get("fps_cap", 30) or 30))
+        except (TypeError, ValueError):
+            fps = 30
+        self.fps_cap = max(1, min(240, fps))
         self.surface_scale = float(d.get("surface_scale", 1.0) or 1.0)
         self.opacity = float(d.get("opacity", 1.0) or 1.0)
         self.visibility_fade_ms = int(d.get("visibility_fade_ms", 400) or 400)

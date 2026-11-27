@@ -1,6 +1,7 @@
 """list_scroll：播放器式纵向滚动歌词列表（对照 list_scroll.rs）。
 
 布局（z 序递增）：bg / cover / info_* / grow_* / row_*
+底部频谱条由渲染器统一叠画，与其余动效共用 global.spectrum_bar。
 滚动模型：槽位 = 相对当前行的偏移 p（-A-1..B+1，各多一圈边缘槽）。
 换行 Δ 行时所有槽位原地重排文本，再把 offset_y 从 Δ*gap 缓动到 0。
 |Δ|>max_slide（seek）改走 ghost 交叉淡入淡出。
@@ -36,6 +37,8 @@ class Params:
         self.cover_fill = 0.62
         self.corner_radius = 12.0
         self.shadow = True
+        self.x_offset = 0.0
+        self.y_offset = -0.06
         self.blur_sigma = 48.0
         self.brightness = 0.55
         self.saturation = 1.15
@@ -125,7 +128,7 @@ class ListScroll:
                      [self.p.color[0], self.p.color[1], self.p.color[2],
                       self.p.info_alpha],
                      TextAlign.Center, 400),
-            0.0, y, max(1.0, pw), fs * 1.7)
+            self.w * self.p.x_offset, y, max(1.0, pw), fs * 1.7)
 
     def _layout_static(self, ctx: Scene):
         w, h = self.w, self.h
@@ -143,8 +146,8 @@ class ListScroll:
         panel_w = w * self.p.panel_w
         side = max(1.0, min(panel_w * self.p.cover_fill,
                             self.p.max_size, h * 0.45))
-        cx = (panel_w - side) / 2.0
-        cy = (h - side) / 2.0 - h * 0.06
+        cx = (panel_w - side) / 2.0 + w * self.p.x_offset
+        cy = (h - side) / 2.0 + h * self.p.y_offset
         if self.cover:
             cover_node = Node.rect(Fill.IMAGE, self.cover, cx, cy, side, side)
         else:
@@ -244,6 +247,8 @@ class ListScroll:
             ("cover.fill", ParamTy.Number, 0.62),
             ("cover.corner_radius", ParamTy.Number, 12),
             ("cover.shadow", ParamTy.Bool, True),
+            ("cover.x_offset", ParamTy.Number, 0.0),
+            ("cover.y_offset", ParamTy.Number, -0.06),
             ("background.blur_radius", ParamTy.Number, 48),
             ("background.brightness", ParamTy.Number, 0.55),
             ("background.saturation", ParamTy.Number, 1.15),
@@ -288,6 +293,8 @@ class ListScroll:
         p.cover_fill = min(1.0, max(0.2, num("cover.fill")))
         p.corner_radius = max(0.0, num("cover.corner_radius"))
         p.shadow = boolean("cover.shadow")
+        p.x_offset = min(0.5, max(-0.5, num("cover.x_offset")))
+        p.y_offset = min(0.5, max(-0.5, num("cover.y_offset")))
         p.blur_sigma = min(250.0, max(0.0, num("background.blur_radius")))
         p.brightness = min(2.0, max(0.0, num("background.brightness")))
         p.saturation = min(2.0, max(0.0, num("background.saturation")))

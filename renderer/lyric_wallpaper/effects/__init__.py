@@ -97,8 +97,11 @@ def merged_bool(merged: dict, path: str) -> bool:
 
 
 def create_effect(effect_id: str):
-    from . import (aurora_wave, beat_pulse, cover_fade, list_scroll,
-                   stack_flip, starfield, vinyl_spectrum)
+    from . import (aurora_wave, beat_pulse, cover_fade, kinetic_type,
+                   list_scroll, stack_flip, starfield, vinyl_spectrum,
+                   video_wallpaper)
+    if effect_id == "kinetic_type":
+        return kinetic_type.KineticType()
     if effect_id == "aurora_wave":
         return aurora_wave.AuroraWave()
     if effect_id == "starfield":
@@ -111,4 +114,6 @@ def create_effect(effect_id: str):
         return beat_pulse.BeatPulse()
     if effect_id == "vinyl_spectrum":
         return vinyl_spectrum.VinylSpectrum()
+    if effect_id == "video_wallpaper":
+        return video_wallpaper.VideoWallpaper()
     return cover_fade.CoverFade()

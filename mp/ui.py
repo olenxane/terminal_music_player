@@ -13,7 +13,8 @@ SPECTRUM_CHARS = " ▁▂▃▄▅▆▇█"
 
 MODE_LABEL_ZH = {
     "sequential": "顺序",
-    "shuffle": "随机",
+    "shuffle": "随机播放",
+    "random": "真·随机播放",
     "repeat_one": "单曲",
     "repeat_all": "列表",
 }
@@ -233,7 +234,7 @@ def _render_title_line(track, player, playlist, theme, width: int,
     else:
         fitted = _fit_text(title_str, available)
 
-    line = Text(no_wrap=True)
+    line = Text(no_wrap=True, overflow="ellipsis")
     line.append(icon_part, style=theme.accent)
     line.append(fitted, style=f"bold {theme.primary}")
     line.append(suffix, style=theme.secondary)

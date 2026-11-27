@@ -11,18 +11,14 @@ import math
 import random
 import sys
 
-from PIL import Image, ImageDraw, ImageFilter
-
-from .. import viz
 from ..anim import Ease, eval_ease
-from ..scene import Fill, Node, Scene, TextAlign, TextSpec
+from ..scene import Fill, Node, Scene, TextAlign
 from ..state import LyricLine, Track, line_index_at
 from . import (ParamTy, Schema, merged_bool, merged_num, merged_str,
                parse_color)
 
 ID_BG = "bg"
 ID_DRAW = "stack_draw"
-PAD = 24
 
 
 class Params:
@@ -59,8 +55,7 @@ def _text_units(text: str) -> float:
 
 class _Card:
     __slots__ = ("text", "cx", "cy", "w", "h", "fs", "tilt", "side",
-                 "age", "dim", "dim_target", "leaving", "leave_age",
-                 "_base_key", "_base", "_rot_key", "_rot")
+                 "age", "dim", "dim_target", "leaving", "leave_age")
 
     def __init__(self, text, cx, cy, w, h, fs, tilt, side):
         self.text = text
@@ -74,10 +69,6 @@ class _Card:
         self.dim_target = 1.0
         self.leaving = False
         self.leave_age = 0.0
-        self._base_key = None
-        self._base: Image.Image | None = None
-        self._rot_key = None
-        self._rot: Image.Image | None = None
 
 
 class StackFlip:
@@ -154,33 +145,28 @@ class StackFlip:
 
     # ---------- 绘制 ----------
 
-    def _card_base(self, r, c: _Card, s: float, is_top: bool) -> Image.Image:
-        key = (s, is_top)
-        if c._base_key == key:
-            return c._base
+    def _draw_card(self, canvas, c: _Card, cx: float, cy: float, ang: float,
+                   op: float, s: float, is_top: bool):
+        """以 (cx, cy) 为中心、ang 度绘制一张卡片，坐标为 surf 像素。"""
         p = self.p
-        cw, ch = max(4, int(c.w * s)), max(4, int(c.h * s))
-        pad = int(PAD * s)
-        img = Image.new("RGBA", (cw + pad * 2, ch + pad * 2), (0, 0, 0, 0))
-        rad = int(p.radius * s)
+        cw, ch = max(4.0, c.w * s), max(4.0, c.h * s)
+        x, y = cx - cw / 2.0, cy - ch / 2.0
+        rad = p.radius * s
+        pushed = canvas.push_scale_rotate(1.0, ang, cx, cy)
         if p.shadow:
-            sh = Image.new("RGBA", img.size, (0, 0, 0, 0))
-            ImageDraw.Draw(sh).rounded_rectangle(
-                (pad, pad + int(6 * s), pad + cw, pad + ch + int(6 * s)),
-                radius=rad, fill=(0, 0, 0, 110))
-            img.alpha_composite(sh.filter(ImageFilter.GaussianBlur(8 * s)))
-        ImageDraw.Draw(img).rounded_rectangle(
-            (pad, pad, pad + cw - 1, pad + ch - 1), radius=rad,
-            fill=viz.rgba255(p.cur_bg if is_top else p.bg))
-        tile = r.layouter.raster(
-            TextSpec(c.text, c.fs * s, p.font_family, p.color,
-                     TextAlign.Center, p.weight), cw, ch)
-        if tile is not None:
-            img.alpha_composite(tile, (pad, pad))
-        c._base_key = key
-        c._base = img
-        c._rot_key = None
-        return img
+            # 多层外扩圆角矩形近似柔和投影
+            black = (0.0, 0.0, 0.0, 1.0)
+            dy = 6 * s
+            for grow, a in ((8.0, 0.10), (4.0, 0.14), (0.0, 0.18)):
+                g = grow * s
+                canvas.fill_round_rect(x - g, y + dy - g, cw + g * 2,
+                                       ch + g * 2, rad + g, black, a * op)
+        canvas.fill_round_rect(x, y, cw, ch, rad,
+                               p.cur_bg if is_top else p.bg, op)
+        canvas.draw_text(c.text, x, y, cw, ch, c.fs * s, p.font_family,
+                         p.weight, p.color, op, TextAlign.Center)
+        if pushed:
+            canvas.pop()
 
     def _pose(self, c: _Card) -> tuple[float, float, float, float]:
         """当前 (中心 x, 中心 y, 角度, 不透明度)，逻辑像素。"""
@@ -202,7 +188,7 @@ class StackFlip:
         cy = py + vx * math.sin(d) + vy * math.cos(d)
         return cx, cy, ang, op
 
-    def _draw(self, r, frame, x0, y0, w, h, s, alpha):
+    def _draw(self, r, canvas, x0, y0, w, h, s, alpha):
         if not self.cards:
             return
         dim = self.p.paused_opacity if self.paused else 1.0
@@ -213,19 +199,7 @@ class StackFlip:
             op *= alpha * dim
             if op <= 0.004:
                 continue
-            base = self._card_base(r, c, s, c is top)
-            rkey = round(ang, 1)
-            if c._rot_key != rkey:
-                c._rot = base.rotate(-ang, Image.BICUBIC, expand=True)
-                c._rot_key = rkey
-            img = c._rot
-            if op < 0.995:
-                img = img.copy()
-                img.putalpha(img.getchannel("A").point(
-                    lambda v, k=op: int(v * k)))
-            iw, ih = img.size
-            viz.paste_layer(frame, img, int(cx * s - iw / 2),
-                            int(cy * s - ih / 2))
+            self._draw_card(canvas, c, cx * s, cy * s, ang, op, s, c is top)
 
     # ---------- Effect 接口 ----------
 

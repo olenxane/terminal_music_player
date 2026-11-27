@@ -10,7 +10,7 @@ import io
 import math
 import sys
 
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image
 
 from .. import viz
 from ..scene import Fill, Node, Scene
@@ -49,22 +49,9 @@ class AuroraWave:
         self.paused = False
         self.clock = 0.0
         self.flow = 1.0              # 0..1 流动系数，暂停时缓停
-        self._bg_key = None
-        self._bg: Image.Image | None = None
         self._ctx: Scene | None = None
 
     # ---------- 绘制 ----------
-
-    def _background(self, W: int, H: int) -> Image.Image:
-        key = (W, H, tuple(self.p.bg_top), tuple(self.p.bg_bottom))
-        if key != self._bg_key:
-            col = Image.new("RGBA", (1, 256))
-            for y in range(256):
-                col.putpixel((0, y), viz.rgba255(
-                    viz.lerp_color(self.p.bg_top, self.p.bg_bottom, y / 255.0)))
-            self._bg = col.resize((W, H), Image.BILINEAR)
-            self._bg_key = key
-        return self._bg
 
     def _band_colors(self):
         base = self.p.color or self.accent
@@ -72,16 +59,18 @@ class AuroraWave:
         return [viz.shift_hue(base, (i - (n - 1) / 2.0) * 0.07)
                 for i in range(n)]
 
-    def _draw(self, r, frame, x0, y0, w, h, s, alpha):
-        W, H = frame.size
-        frame.alpha_composite(self._background(W, H))
+    def _draw(self, r, canvas, x0, y0, w, h, s, alpha):
+        W, H = canvas.size
+        canvas.fill_vgradient(0, 0, W, H, self.p.bg_top, self.p.bg_bottom,
+                              alpha)
         au = self._ctx.audio if self._ctx is not None else None
         levels = ([au.bass, au.mid, au.treble] if au else [0.0, 0.0, 0.0])
         energy = au.energy if au else 0.0
         pulse = au.pulse if au else 0.0
 
         sw, sh = max(8, W // DOWN), max(8, H // DOWN)
-        layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        off = canvas.offscreen("aurora", sw, sh)
+        off.begin()
         n = self.p.bands
         cols = self._band_colors()
         t = self.clock / 1000.0 * self.p.speed
@@ -102,11 +91,15 @@ class AuroraWave:
                 top.append((x, y - th * 0.5))
                 bot.append((x, y + th * 0.5))
             a = self.p.opacity * (0.45 + 0.4 * lv) * alpha
-            ImageDraw.Draw(layer).polygon(top + bot[::-1],
-                                          fill=viz.rgba255(cols[i], a))
-        layer = layer.filter(ImageFilter.GaussianBlur(
-            radius=max(1.0, self.p.blur * s / DOWN)))
-        frame.alpha_composite(layer.resize((W, H), Image.BILINEAR))
+            off.fill_polygon(top + bot[::-1], cols[i], a)
+        bmp = off.end()
+        # 离屏按 1/DOWN 绘制，放大铺满整屏；sigma 以离屏像素计
+        k = max(W / sw, H / sh)
+        sigma = self.p.blur * s / DOWN
+        if sigma > 0.0:
+            canvas.draw_blurred(bmp, sigma, 0, 0, scale=k, key="aurora")
+        else:
+            canvas.draw_bitmap(bmp, 0, 0, sw * k, sh * k)
 
     # ---------- Effect 接口 ----------
 
@@ -151,7 +144,6 @@ class AuroraWave:
         p.lyric_y = clamp(num("lyric.center_y"), 0.1, 0.95)
         self.p = p
         self.lyr.cfg = LyricCfg(merged)
-        self._bg_key = None
         return True
 
     def _layout(self, ctx: Scene):

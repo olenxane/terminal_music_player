@@ -39,8 +39,9 @@ def scan_music_dirs(paths: list) -> list:
 class Playlist:
     tracks: list = field(default_factory=list)
     index: int = 0
-    mode: str = "sequential"  # sequential / shuffle / repeat_one / repeat_all
+    mode: str = "sequential"  # sequential / shuffle / random / repeat_one / repeat_all
     _shuffle_order: list = field(default_factory=list)
+    _random_history: list = field(default_factory=list)  # 真·随机模式的播放历史（供 prev 回退）
     _queue: list = field(default_factory=list)  # FIFO 播放队列（存储 track 索引或 OnlineTrack）
     _buffer_stack: list = field(default_factory=list)  # LIFO 播放历史缓冲栈
     _from_queue: bool = False  # 当前是否处于队列/缓冲栈模式
@@ -49,11 +50,13 @@ class Playlist:
         self.tracks = scan_music_dir(path)
         self.index = 0
         self._rebuild_shuffle()
+        self._random_history.clear()
 
     def load_dirs(self, paths: list):
         self.tracks = scan_music_dirs(paths)
         self.index = 0
         self._rebuild_shuffle()
+        self._random_history.clear()
 
     def _rebuild_shuffle(self):
         self._shuffle_order = list(range(len(self.tracks)))
@@ -69,18 +72,32 @@ class Playlist:
         self.mode = mode
         if mode == "shuffle":
             self._rebuild_shuffle()
+        elif mode == "random":
+            self._random_history.clear()
 
     def next(self):
         if not self.tracks:
             return None
         if self.mode == "repeat_one":
             return self.current
-        if self.mode == "shuffle":
+        if self.mode == "random":
+            # 真·随机播放：独立抽取，允许重复（可能抽到刚播完的同一首）
+            self._random_history.append(self.index)
+            self.index = random.randrange(len(self.tracks))
+        elif self.mode == "shuffle":
             if self.index in self._shuffle_order:
                 pos = self._shuffle_order.index(self.index)
             else:
                 pos = -1
-            pos = (pos + 1) % len(self._shuffle_order)
+            pos += 1
+            if pos >= len(self._shuffle_order):
+                # 一轮播完后重洗新一轮；新一轮首曲不与刚播完的重复
+                prev_index = self.index
+                self._rebuild_shuffle()
+                if len(self._shuffle_order) > 1 and self._shuffle_order[0] == prev_index:
+                    self._shuffle_order[0], self._shuffle_order[-1] = \
+                        self._shuffle_order[-1], self._shuffle_order[0]
+                pos = 0
             self.index = self._shuffle_order[pos]
         else:
             self.index = (self.index + 1) % len(self.tracks)
@@ -89,7 +106,15 @@ class Playlist:
     def prev(self):
         if not self.tracks:
             return None
-        if self.mode == "shuffle" and self._shuffle_order:
+        if self.mode == "random":
+            # 真·随机按历史回退；丢弃失效索引，无历史时退化为随机抽
+            while self._random_history:
+                i = self._random_history.pop()
+                if 0 <= i < len(self.tracks):
+                    self.index = i
+                    return self.current
+            self.index = random.randrange(len(self.tracks))
+        elif self.mode == "shuffle" and self._shuffle_order:
             pos = self._shuffle_order.index(self.index) if self.index in self._shuffle_order else 0
             pos = (pos - 1) % len(self._shuffle_order)
             self.index = self._shuffle_order[pos]

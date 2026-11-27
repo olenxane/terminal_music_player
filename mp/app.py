@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import faulthandler
 import os
+import queue
 import random
 import sys
 import threading
@@ -29,7 +30,7 @@ from .lyrics import format_lrc_time
 from .lyrics_bridge import (LyricsBridge, b64 as _lyrics_b64,
                             wic_safe_cover)
 
-MODE_CYCLE = ["sequential", "shuffle", "repeat_one", "repeat_all"]
+MODE_CYCLE = ["sequential", "shuffle", "random", "repeat_one", "repeat_all"]
 
 
 def _enable_windows_vt() -> bool:
@@ -126,13 +127,15 @@ class App:
         self.lyrics_data = None
         self._theme_keys = self.cfg.theme_names()
         self._running = True
+        # 托盘播放控制命令队列：托盘线程入队，主循环每帧 drain 执行
+        self._tray_cmd_queue = queue.Queue()
         self._pending_dir_setup = False
         self._spectrum_on = self.cfg.spectrum.enabled
         self._selector_active = False
         self._search_str = ""
         self._selector_index = 0
         self._filtered_indices = list(range(len(self.playlist.tracks))) if self.playlist.tracks else []
-        self._selector_shuffle_order = None  # shuffle 模式下选择器的随机显示顺序（index → 位置）
+        self._selector_shuffle_order = None  # 随机类模式下选择器的随机显示顺序（index → 位置）
         self._selector_search_pending = False
         self._selector_search_reset = False
         self._selector_last_input = 0.0
@@ -582,6 +585,10 @@ class App:
         self.online_mgr._qq_quality = self.cfg.online_music.qq_quality
         self.online_mgr._wy_quality = self.cfg.online_music.wy_quality
         self.online_mgr._bi_quality = self.cfg.online_music.bi_quality
+        # 应用配置里的播放模式（值相同则不动，避免清空随机历史/重洗顺序）
+        new_mode = self.cfg.playback.playlist_mode
+        if new_mode != self.playlist.mode:
+            self.playlist.set_mode(new_mode)
 
     def rerun_dir_setup(self):
         self._pending_dir_setup = True
@@ -610,8 +617,8 @@ class App:
             self._search_str = ""
             self._selector_index = 0
             self._selector_search_pending = False
-            # 随机播放模式下选择器按随机顺序显示（打开时固定一次，避免输入时跳动）
-            if self.playlist.mode == "shuffle":
+            # 随机类模式下选择器按随机顺序显示（打开时固定一次，避免输入时跳动）
+            if self.playlist.mode in ("shuffle", "random"):
                 order = list(range(len(self.playlist.tracks)))
                 random.shuffle(order)
                 self._selector_shuffle_order = {idx: pos for pos, idx in enumerate(order)}
@@ -1378,7 +1385,7 @@ class App:
 
     def _build_online_renderable(self):
         cfg = self.cfg
-        w = self.cfg.playback.ui_width
+        w = self._ui_width()
         v = self._online_view
         if self._online_loading:
             return online_ui.build_online_loading_ui(cfg)
@@ -1740,7 +1747,9 @@ class App:
         try:
             from .tray import TrayController
             self._tray = TrayController(self.cfg.raw.get("tray", {}),
-                                        on_quit=self._request_quit)
+                                        on_quit=self._request_quit,
+                                        on_command=self._queue_tray_command,
+                                        state_fn=self._playback_state)
             self._tray.start()
         except Exception:
             log_exception("系统托盘启动失败")
@@ -1749,6 +1758,46 @@ class App:
     def _request_quit(self) -> None:
         """托盘线程调用：只置标志，主循环下一帧退出并走正常清理。"""
         self._running = False
+
+    def _queue_tray_command(self, cmd: str) -> None:
+        """托盘线程调用：播放控制命令入队，主循环下一帧执行。"""
+        self._tray_cmd_queue.put(cmd)
+
+    def _playback_state(self):
+        """托盘线程调用：读播放状态与音量，供托盘菜单动态标签（只读）。"""
+        return (self.player.state.name, self.player.volume)
+
+    def _drain_tray_commands(self) -> None:
+        """执行托盘播放控制命令：与按键共用同一套方法，播放状态仍只在
+        主线程修改（托盘线程只入队，同 _request_quit 的信号模式）。"""
+        q = self._tray_cmd_queue
+        while True:
+            try:
+                cmd = q.get_nowait()
+            except queue.Empty:
+                return
+            if cmd == "play_pause":
+                self.play_pause()
+            elif cmd == "next":
+                self.next_track()
+            elif cmd == "prev":
+                self.prev_track()
+            elif cmd == "vol_up":
+                self.player.volume_relative(0.05)
+            elif cmd == "vol_down":
+                self.player.volume_relative(-0.05)
+
+    def _ui_width(self) -> int:
+        """实际渲染宽度：终端宽度留 1 列避免行尾自动换行，ui_width 大于 0 时作为上限。"""
+        limit = self.cfg.playback.ui_width
+        try:
+            term_w = self.console.size.width
+        except Exception:
+            return limit if limit > 0 else 80
+        width = term_w - 1
+        if limit > 0:
+            width = min(limit, width)
+        return max(20, width)
 
     def _mirror_size_tick(self) -> None:
         """每帧同步控制台尺寸给镜像客户端（变化才发包）。"""
@@ -1794,10 +1843,17 @@ class App:
 
         with KeyReader() as keys:
             with Live(console=self.console, screen=False, auto_refresh=False) as live:
+                last_term_w = self.console.size.width
                 while self._running:
                     t0 = time.time()
                     self._heartbeat = time.monotonic()
                     self._mirror_size_tick()
+                    # 终端改宽后旧帧会被重排，Live 回退的行数对不上会留下残影，清屏一次
+                    term_w = self.console.size.width
+                    if term_w != last_term_w:
+                        last_term_w = term_w
+                        self.console.clear()
+                    ui_width = self._ui_width()
                     # 每帧批量清空按键缓冲：帧间隔只消费一个键时，快速打字或
                     # 输入法整串上屏会在 ConPTY 输入缓冲积压，表现为按键响应
                     # 滞后数秒。批量消费后仍设上限，避免一帧内触发过多重操作。
@@ -1809,6 +1865,9 @@ class App:
                             break
                         budget -= 1
                         key = keys.read_key(timeout=0.0)
+
+                    # 托盘发来的播放控制命令（托盘线程只入队，这里主线程执行）
+                    self._drain_tray_commands()
 
                     if self._pending_dir_setup:
                         self._pending_dir_setup = False
@@ -1842,13 +1901,13 @@ class App:
                         renderable = ui.build_song_selector_ui(
                             self.cfg, self.playlist, self._search_str,
                             self._filtered_indices, self._selector_index,
-                            width=self.cfg.playback.ui_width,
+                            width=ui_width,
                         )
                     else:
                         renderable = ui.build_compact_ui(
                             self.cfg, self.current_track, self.player, levels,
                             self.lyrics_data, self.playlist, self._spectrum_on,
-                            width=self.cfg.playback.ui_width,
+                            width=ui_width,
                             status=self._current_status(),
                         )
                     live.update(renderable, refresh=True)

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import queue
 import sys
 import time
@@ -23,7 +24,6 @@ from .render import Renderer
 from .scene import Scene
 from .audio import AudioState
 from .state import IpcMsg, PlayKind, PlayerState, parse_line
-from .text import TextLayouter, gdiplus_init, gdiplus_shutdown
 from . import win32 as w
 
 
@@ -65,15 +65,16 @@ def main() -> int:
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
     w.user32.SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
     w.ole32.CoInitializeEx(None, 0)  # COINIT_APARTMENTTHREADED
-    gdiplus_init()
     _window.set_main_tid(w.kernel32.GetCurrentThreadId())
     ctl = _create_ctl_window()
+    # 默认 15.6ms 计时粒度下 16ms 等待会被拉长，帧率上限达不到
+    w.winmm.timeBeginPeriod(1)
     try:
         code = _run()
     finally:
+        w.winmm.timeEndPeriod(1)
         if ctl:
             w.user32.DestroyWindow(ctl)
-        gdiplus_shutdown()
         w.ole32.CoUninitialize()
         if mutex:
             w.kernel32_le.CloseHandle(mutex)
@@ -130,7 +131,8 @@ def _run() -> int:
 
     player = PlayerState()
     visibility = 0.0
-    vis_target = 0.0
+    # keeps_visible 动效（视频壁纸）不随音乐状态淡出
+    vis_target = 1.0 if getattr(effect, "keeps_visible", False) else 0.0
     vis_fade_ms = max(1, theme.global_.visibility_fade_ms)
 
     last_frame = time.monotonic()
@@ -145,6 +147,8 @@ def _run() -> int:
 
     msg = w.MSG()
     harr = (w.wt.HANDLE * 1)(wake.raw())
+    # 按截止时间排帧：渲染耗时计入帧间隔，IPC 唤醒也不能突破上限
+    next_frame = time.monotonic()
 
     while True:
         # 1) 抽干 Win32 消息
@@ -194,14 +198,16 @@ def _run() -> int:
             elif m.type == "stop":
                 player.apply(m)
                 effect.on_disconnect(scene)
-                vis_target = 0.0
+                if not getattr(effect, "keeps_visible", False):
+                    vis_target = 0.0
                 dirty = True
 
         # 3) 心跳超时 → 淡出
         if player.heartbeat_expired():
             player.mark_dead()
             effect.on_disconnect(scene)
-            vis_target = 0.0
+            if not getattr(effect, "keeps_visible", False):
+                vis_target = 0.0
             dirty = True
         # 重连成功 → 淡入
         if player.connected and vis_target < 1.0 and player.track is not None:
@@ -222,6 +228,11 @@ def _run() -> int:
                     cover = player.cover or _cover.default_bytes()
                     new_eff.on_track(scene, player.track, player.lyrics, cover)
                 effect = new_eff
+                # 切动效时按新动效的可见性语义重置（视频壁纸独立于音乐）
+                if getattr(effect, "keeps_visible", False):
+                    vis_target = 1.0
+                elif player.track is None:
+                    vis_target = 0.0
             else:
                 effect.configure(params)
                 effect.resize(scene, float(sw), float(sh))
@@ -274,7 +285,10 @@ def _run() -> int:
         if player.kind != last_kind:
             last_kind = player.kind
             effect.on_pause(scene, player.kind == PlayKind.Paused)
-            vis_target = 0.0 if player.kind == PlayKind.Stopped else 1.0
+            if getattr(effect, "keeps_visible", False):
+                vis_target = 1.0
+            else:
+                vis_target = 0.0 if player.kind == PlayKind.Stopped else 1.0
             dirty = True
         audio_on = audio.active()
         if audio_on:
@@ -294,20 +308,30 @@ def _run() -> int:
             dirty = True
 
         # 7) 按需渲染（暖机期内无条件逐帧提交，让 DWM 采纳子窗）
-        in_warmup = time.monotonic() < warmup_until
+        interval = 1.0 / theme.global_.fps_cap
+        now = time.monotonic()
+        in_warmup = now < warmup_until
         need_render = (dirty or scene.animating() or in_warmup or
                        abs(visibility - vis_target) > 0.001)
-        if need_render and (visibility > 0.001 or in_warmup):
-            renderer.render_and_present(
-                win.hwnd, scene, visibility * theme.global_.opacity)
+        frame_due = now >= next_frame
+        if need_render and frame_due:
+            if visibility > 0.001 or in_warmup:
+                renderer.render_and_present(
+                    win.hwnd, scene, visibility * theme.global_.opacity)
+            elif dirty:
+                renderer.render_and_present(win.hwnd, scene, 0.0)
             dirty = False
-        elif need_render and dirty:
-            renderer.render_and_present(win.hwnd, scene, 0.0)
-            dirty = False
+            next_frame += interval
+            # 落后超过一帧时不补帧，从当前时刻重新排
+            if next_frame < now:
+                next_frame = now + interval
 
         # 8) 等下一帧 / 消息 / IPC 事件
-        idle = not need_render and not scene.animating()
-        timeout_ms = 500 if idle else int(1000.0 / max(1, theme.global_.fps_cap))
+        if need_render or scene.animating():
+            timeout_ms = max(0, math.ceil(
+                (next_frame - time.monotonic()) * 1000.0))
+        else:
+            timeout_ms = 500
         w.user32.MsgWaitForMultipleObjectsEx(
             1, harr, timeout_ms, w.QS_ALLINPUT, w.MWMO_INPUTAVAILABLE)
 

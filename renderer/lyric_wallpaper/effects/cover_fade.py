@@ -34,6 +34,7 @@ class Params:
         self.max_size = 420.0
         self.corner_radius = 10.0
         self.shadow = True
+        self.x_offset = 0.0
         self.y_offset = -0.04
         self.blur_sigma = 48.0
         self.brightness = 0.55
@@ -105,7 +106,7 @@ class CoverFade:
                                      0.0, 0.0, w, h))
         side = min(self.p.max_size, w * 0.7, h * 0.55)
         side = max(1.0, side)
-        cx = (w - side) / 2.0
+        cx = (w - side) / 2.0 + w * self.p.x_offset
         cy = (h - side) / 2.0 + h * self.p.y_offset
         if self.cover:
             cover_node = Node.rect(Fill.IMAGE, self.cover, cx, cy, side, side)
@@ -286,6 +287,7 @@ class CoverFade:
             ("cover.max_size", ParamTy.Number, 420),
             ("cover.corner_radius", ParamTy.Number, 10),
             ("cover.shadow", ParamTy.Bool, True),
+            ("cover.x_offset", ParamTy.Number, 0.0),
             ("cover.y_offset", ParamTy.Number, -0.04),
             ("background.blur_radius", ParamTy.Number, 48),
             ("background.brightness", ParamTy.Number, 0.55),
@@ -325,7 +327,8 @@ class CoverFade:
         p.max_size = max(24.0, num("cover.max_size"))
         p.corner_radius = max(0.0, num("cover.corner_radius"))
         p.shadow = boolean("cover.shadow")
-        p.y_offset = num("cover.y_offset")
+        p.x_offset = min(0.5, max(-0.5, num("cover.x_offset")))
+        p.y_offset = min(0.5, max(-0.5, num("cover.y_offset")))
         p.blur_sigma = min(250.0, max(0.0, num("background.blur_radius")))
         p.brightness = min(2.0, max(0.0, num("background.brightness")))
         p.saturation = min(2.0, max(0.0, num("background.saturation")))

@@ -16,6 +16,11 @@ kernel32_le = ctypes.WinDLL("kernel32", use_last_error=True)
 shell32 = ctypes.windll.shell32
 gdiplus = ctypes.windll.gdiplus
 ole32 = ctypes.windll.ole32
+winmm = ctypes.windll.winmm
+# 设置面板「浏览…」文件对话框
+comdlg32 = ctypes.windll.comdlg32
+comdlg32.GetOpenFileNameW.argtypes = [ctypes.c_void_p]
+comdlg32.GetOpenFileNameW.restype = wt.BOOL
 
 # ---------- 常用常量 ----------
 WS_POPUP = 0x80000000
@@ -116,6 +121,12 @@ CLIP_DEFAULT_PRECIS = 0
 FW_NORMAL = 400
 FW_BOLD = 700
 
+# GetOpenFileNameW
+OFN_READONLY = 0x0001
+OFN_HIDEREADONLY = 0x0004
+OFN_FILEMUSTEXIST = 0x1000
+OFN_PATHMUSTEXIST = 0x0800
+
 # GDI+
 GP_OK = 0
 PixelFormat32bppPARGB = 0xE200B
@@ -179,6 +190,26 @@ class RGBQUAD(ctypes.Structure):
 class BITMAPINFO(ctypes.Structure):
     _fields_ = [("bmiHeader", BITMAPINFOHEADER),
                 ("bmiColors", RGBQUAD * 1)]
+
+
+class OPENFILENAMEW(ctypes.Structure):
+    """comdlg32 文件对话框参数；lpstrFilter/lpstrFile 用 c_void_p 以支持内嵌 NUL。"""
+    _fields_ = [("lStructSize", wt.DWORD), ("hwndOwner", wt.HWND),
+                ("hInstance", wt.HINSTANCE),
+                ("lpstrFilter", ctypes.c_void_p),
+                ("lpstrCustomFilter", ctypes.c_void_p),
+                ("nMaxCustFilter", wt.DWORD), ("nFilterIndex", wt.DWORD),
+                ("lpstrFile", ctypes.c_void_p), ("nMaxFile", wt.DWORD),
+                ("lpstrFileTitle", ctypes.c_void_p),
+                ("nMaxFileTitle", wt.DWORD),
+                ("lpstrInitialDir", ctypes.c_void_p),
+                ("lpstrTitle", ctypes.c_void_p),
+                ("Flags", wt.DWORD), ("nFileOffset", wt.WORD),
+                ("nFileExtension", wt.WORD), ("lpstrDefExt", wt.LPCWSTR),
+                ("lCustData", wt.LPARAM), ("lpfnHook", ctypes.c_void_p),
+                ("lpTemplateName", ctypes.c_void_p),
+                ("pvReserved", ctypes.c_void_p), ("dwReserved", wt.DWORD),
+                ("FlagsEx", wt.DWORD)]
 
 
 WNDPROC = ctypes.WINFUNCTYPE(wt.LPARAM, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
@@ -328,6 +359,11 @@ kernel32_le.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
 kernel32_le.CreateMutexW.restype = wt.HANDLE
 kernel32_le.CloseHandle.argtypes = [wt.HANDLE]
 ERROR_ALREADY_EXISTS = 183
+
+winmm.timeBeginPeriod.argtypes = [wt.UINT]
+winmm.timeBeginPeriod.restype = wt.UINT
+winmm.timeEndPeriod.argtypes = [wt.UINT]
+winmm.timeEndPeriod.restype = wt.UINT
 
 gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
 gdi32.CreateCompatibleDC.restype = wt.HDC

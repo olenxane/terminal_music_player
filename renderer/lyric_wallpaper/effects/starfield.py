@@ -11,7 +11,7 @@ import math
 import random
 import sys
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from .. import viz
 from ..scene import Fill, Node, Scene
@@ -63,8 +63,6 @@ class Starfield:
         self.rng = random.Random(7)
         self.stars: list[_Star] = []
         self.vel = 0.0
-        self._glow_key = None
-        self._glow: Image.Image | None = None
         self._ctx: Scene | None = None
 
     def _reset_stars(self):
@@ -73,26 +71,19 @@ class Starfield:
 
     # ---------- 绘制 ----------
 
-    def _draw(self, r, frame, x0, y0, w, h, s, alpha):
-        W, H = frame.size
-        bg = Image.new("RGBA", (W, H), viz.rgba255(self.p.bg_color, alpha))
-        frame.alpha_composite(bg)
+    def _draw(self, r, canvas, x0, y0, w, h, s, alpha):
+        W, H = canvas.size
+        canvas.fill_rect(0, 0, W, H, self.p.bg_color, alpha)
         au = self._ctx.audio if self._ctx is not None else None
         bass = au.bass if au else 0.0
         cx, cy = W / 2.0, H / 2.0
 
         if self.p.nebula > 0.0:
             col = self.p.nebula_color or self.accent
-            key = tuple(col)
-            if key != self._glow_key:
-                self._glow = viz.glow_sprite(col)
-                self._glow_key = key
             rad = min(W, H) * (0.42 + 0.08 * bass)
-            viz.draw_glow(frame, self._glow, cx, cy, rad * 1.5, rad,
-                          self.p.nebula * (0.55 + 0.45 * bass) * alpha)
+            canvas.fill_glow(cx, cy, rad * 1.5, rad, col,
+                             self.p.nebula * (0.55 + 0.45 * bass) * alpha)
 
-        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        dr = ImageDraw.Draw(layer)
         f = max(W, H) * FOCAL
         streak = self.p.trail * min(1.0, self.vel / max(0.001, self.p.speed * 3))
         for st in self.stars:
@@ -104,17 +95,15 @@ class Starfield:
             a = alpha * min(1.0, near * 1.3)
             size = max(1.0, self.p.star_size * s * (0.3 + near * 1.2))
             c = viz.lerp_color([0.75, 0.8, 1.0, 1.0], [1, 1, 1, 1], near)
-            fill = viz.rgba255(c, a)
             if streak > 0.05:
                 pk = f / max(NEAR, st.pz)
                 tx = cx + st.x * pk
                 ty = cy + st.y * pk
                 ex = sx + (tx - sx) * streak
                 ey = sy + (ty - sy) * streak
-                dr.line((ex, ey, sx, sy), fill=fill, width=max(1, int(size)))
+                canvas.draw_line(ex, ey, sx, sy, c, max(1, int(size)), a)
             rr = size / 2.0
-            dr.ellipse((sx - rr, sy - rr, sx + rr, sy + rr), fill=fill)
-        frame.alpha_composite(layer)
+            canvas.fill_ellipse(sx, sy, rr, rr, c, a)
 
     # ---------- Effect 接口 ----------
 

@@ -108,7 +108,8 @@ def compute_metrics(cfg: Config) -> dict:
     wcfg_play = ycfg.get("playback", {}) or {}
     spec = ycfg.get("spectrum", {}) or {}
 
-    cols = w["cols"] if isinstance(w["cols"], int) else int(wcfg_play.get("ui_width", 80))
+    # ui_width 为 0 表示跟随终端，渲染窗口没有终端可参照，回退 80 列
+    cols = w["cols"] if isinstance(w["cols"], int) else (int(wcfg_play.get("ui_width", 0) or 0) or 80)
     cols = max(30, cols)
     rows_auto = 3
     if spec.get("enabled", True):
