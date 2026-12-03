@@ -1,28 +1,16 @@
-"""托盘「设置」弹出的原生 Win32 配置面板（对照 settings.rs）。
+"""壁纸设置面板的共享配置语义：字段描述表 + 子进程面板管理。
 
-零 GUI 框架：面板直接读写 lyrics_theme.json，生效靠主循环 mtime 热重载（≤1s）。
-布局：左右两列；左列 = 动效/全局/封面/背景，右列 = 当前动效的歌词参数
-（list_scroll 额外有「曲目信息」组）。
-控件：数字/字符串/颜色 → EDIT；布尔 → AUTOCHECKBOX；layout/effect → COMBOBOX。
+界面实现已迁到 settings_tk.py（tkinter，独立进程运行）；
+本模块只保留双方共用的 Field/Ctrl/F_* 描述表与读写路径工具。
+settings_win32.py 是旧裸 Win32 面板的留档备份，不再被引用。
 """
 from __future__ import annotations
 
-import ctypes
-import json
+import subprocess
 
-from . import win32 as w
-from .config import write_theme_atomic
-from .effects import parse_color
-from .window import main_thread_id
+WM_OPEN_SETTINGS = 0x8000 + 0x100   # WM_APP + 0x100，托盘 → 渲染器主循环
+WM_SETTINGS_CLOSED = 0x8000 + 0x101  # 保留兼容；tkinter 面板独立进程后不再使用
 
-WM_OPEN_SETTINGS = w.WM_APP + 0x100
-WM_SETTINGS_CLOSED = w.WM_APP + 0x101
-
-CLASS = "LyricWallpaperSettings"
-IDC_SAVE = 100
-IDC_CLOSE = 101
-IDCTL_BASE = 200
-IDC_BROWSE_BASE = 300     # Ctrl.Path 的「浏览…」按钮：基址 + 控件序号
 
 # ---------- 字段描述表 ----------
 
@@ -343,264 +331,6 @@ def _field_value(root: dict, effect_id: str, f: Field):
     return (base or {}).get(f.key)
 
 
-# ---------- 面板状态（按 hwnd 注册，替代 Rust 的 GWLP_USERDATA 裸指针） ----------
-
-class PanelState:
-    def __init__(self, path, effect_id, root):
-        self.path = path
-        self.effect_id = effect_id
-        self.root = root
-        self.ctrls = []          # [(field, hwnd)]
-        self.font = 0
-        self.font_bold = 0
-
-
-_panels: dict[int, PanelState] = {}
-# CreateWindow lpCreateParams 传入 id(ps)，WM_CREATE 时按此取回（避免 py_object 指针段错误）
-_pending_panels: dict[int, PanelState] = {}
-_panel_wndproc_ref = None
-_panel_class_registered = False
-
-
-class Panel:
-    """单例管理器：已开着就只拉到前台。"""
-
-    def __init__(self):
-        self.hwnd = 0
-
-    def mark_closed(self, hwnd: int):
-        if self.hwnd == hwnd:
-            self.hwnd = 0
-
-    def open(self, theme):
-        if self.hwnd and w.user32.IsWindow(self.hwnd):
-            _bring_front(self.hwnd)
-            return
-        h = _create_window(theme)
-        if h:
-            self.hwnd = h
-            _bring_front(h)
-        else:
-            print("[settings] 面板创建失败", flush=True)
-
-
-def _bring_front(hwnd):
-    w.user32.ShowWindow(hwnd, w.SW_SHOW)
-    w.user32.SetForegroundWindow(hwnd)
-    w.user32.BringWindowToTop(hwnd)
-
-
-def _scale(v: int, dpi: int) -> int:
-    return v * dpi // 96
-
-
-def _make_font(dpi: int, weight: int) -> int:
-    px = -(9 * dpi // 72)
-    return w.gdi32.CreateFontW(px, 0, 0, 0, weight, 0, 0, 0,
-                               w.DEFAULT_CHARSET, 0, 0,
-                               w.CLEARTYPE_QUALITY, 0, "Microsoft YaHei UI")
-
-
-def _register_class(hinst):
-    global _panel_class_registered, _panel_wndproc_ref
-    if _panel_class_registered:
-        return
-    _panel_class_registered = True
-
-    @w.WNDPROC
-    def panel_wndproc(hwnd, msg, wp, lp):
-        if msg == w.WM_CREATE:
-            cs = ctypes.cast(lp, ctypes.POINTER(w.CREATESTRUCTW)).contents
-            ps = _pending_panels.pop(cs.lpCreateParams, None)
-            if ps is None:
-                return 0
-            _panels[hwnd] = ps
-            dpi = w.user32.GetDpiForSystem()
-            _build_controls(hwnd, ps, dpi, hinst_holder[0])
-            _add_buttons(hwnd, ps)
-            return 0
-        if msg == w.WM_COMMAND:
-            cid = wp & 0xFFFF
-            ps = _panels.get(hwnd)
-            if cid == IDC_SAVE and ps is not None:
-                _do_save(hwnd, ps)
-                return 0
-            if cid == IDC_CLOSE:
-                w.user32.DestroyWindow(hwnd)
-                return 0
-            if (ps is not None and
-                    IDC_BROWSE_BASE <= cid <
-                    IDC_BROWSE_BASE + len(ps.ctrls)):
-                _browse_for(ps, hwnd, cid - IDC_BROWSE_BASE)
-                return 0
-            return w.user32.DefWindowProcW(hwnd, msg, wp, lp)
-        if msg == w.WM_CLOSE:
-            w.user32.DestroyWindow(hwnd)
-            return 0
-        if msg == w.WM_DESTROY:
-            ps = _panels.pop(hwnd, None)
-            if ps is not None:
-                if ps.font:
-                    w.gdi32.DeleteObject(ps.font)
-                if ps.font_bold:
-                    w.gdi32.DeleteObject(ps.font_bold)
-            w.user32.PostThreadMessageW(main_thread_id(), WM_SETTINGS_CLOSED,
-                                        0, hwnd)
-            return 0
-        return w.user32.DefWindowProcW(hwnd, msg, wp, lp)
-
-    _panel_wndproc_ref = panel_wndproc
-    wc = w.WNDCLASSW()
-    wc.lpfnWndProc = panel_wndproc
-    wc.hInstance = hinst
-    wc.lpszClassName = CLASS
-    wc.hbrBackground = w.COLOR_WINDOW + 1
-    w.user32.RegisterClassW(ctypes.byref(wc))
-
-
-# hinst 全局保存：panel_wndproc 闭包引用
-hinst_holder = [0]
-
-
-def _mk(parent, cls, text, style, ex, x, y, cw, ch, cid, hinst, font):
-    hwnd = w.user32.CreateWindowExW(ex, cls, text, style, x, y, cw, ch,
-                                    parent, cid, hinst, None)
-    if hwnd and font:
-        w.user32.SendMessageW(hwnd, w.WM_SETFONT, font, 1)
-    return hwnd
-
-
-def _build_controls(hwnd, ps: PanelState, dpi: int, hinst: int):
-    s = lambda v: _scale(v, dpi)
-    label_w = s(136)
-    ctrl_x = s(140)
-    ctrl_w = s(168)
-    row_h = s(30)
-    head_h = s(24)
-    col_w = s(308)
-    col_gap = s(28)
-    margin = s(14)
-    child_style = w.WS_CHILD | w.WS_VISIBLE | w.WS_TABSTOP
-
-    for ci, groups in enumerate(_cols_for(ps.effect_id)):
-        col_x = margin + ci * (col_w + col_gap)
-        y = margin
-        for head, fields in groups:
-            _mk(hwnd, "STATIC", head, w.WS_CHILD | w.WS_VISIBLE, 0,
-                col_x, y + s(2), col_w, s(18), 0, hinst, ps.font_bold)
-            y += head_h
-            for f in fields:
-                _mk(hwnd, "STATIC", f.label, w.WS_CHILD | w.WS_VISIBLE, 0,
-                    col_x, y + s(4), label_w, s(18), 0, hinst, ps.font)
-                cid = IDCTL_BASE + len(ps.ctrls)
-                val = _field_value(ps.root, ps.effect_id, f)
-                if f.ctrl == Ctrl.Bool:
-                    on = bool(val) if val is not None else f.default_bool
-                    h = _mk(hwnd, "BUTTON", "",
-                            child_style | w.BS_AUTOCHECKBOX, 0,
-                            col_x + ctrl_x, y, s(20), s(20), cid, hinst, ps.font)
-                    w.user32.SendMessageW(h, w.BM_SETCHECK, 1 if on else 0, 0)
-                elif f.ctrl == Ctrl.Choice:
-                    h = _mk(hwnd, "COMBOBOX", "",
-                            child_style | w.CBS_DROPDOWNLIST | w.WS_VSCROLL, 0,
-                            col_x + ctrl_x, y, ctrl_w, s(120), cid, hinst, ps.font)
-                    cur = str(val) if val is not None else f.disp_default
-                    sel = 0
-                    for i, o in enumerate(f.opts):
-                        if o == cur:
-                            sel = i
-                        buf = ctypes.c_wchar_p(o)
-                        w.user32.SendMessageW(h, w.CB_ADDSTRING, 0,
-                                              ctypes.cast(buf, ctypes.c_void_p).value)
-                    w.user32.SendMessageW(h, w.CB_SETCURSEL, sel, 0)
-                elif f.ctrl == Ctrl.Path:
-                    # 文本框缩短，右侧留「浏览…」按钮
-                    btn_w = s(52)
-                    text = str(val) if isinstance(val, str) else f.disp_default
-                    h = _mk(hwnd, "EDIT", text,
-                            child_style | w.ES_AUTOHSCROLL | w.ES_LEFT,
-                            w.WS_EX_CLIENTEDGE,
-                            col_x + ctrl_x, y, ctrl_w - btn_w - s(6), s(22),
-                            cid, hinst, ps.font)
-                    _mk(hwnd, "BUTTON", "浏览…",
-                        child_style | w.BS_PUSHBUTTON, 0,
-                        col_x + ctrl_x + ctrl_w - btn_w, y, btn_w, s(22),
-                        IDC_BROWSE_BASE + len(ps.ctrls), hinst, ps.font)
-                else:
-                    if isinstance(val, (int, float)) and not isinstance(val, bool):
-                        text = _fmt_num(float(val))
-                    elif isinstance(val, str):
-                        text = val
-                    elif isinstance(val, bool):
-                        text = str(val).lower()
-                    else:
-                        text = f.disp_default
-                    h = _mk(hwnd, "EDIT", text,
-                            child_style | w.ES_AUTOHSCROLL | w.ES_LEFT,
-                            w.WS_EX_CLIENTEDGE,
-                            col_x + ctrl_x, y, ctrl_w, s(22), cid, hinst, ps.font)
-                ps.ctrls.append((f, h))
-                y += row_h
-
-
-def _read_ctrl(f: Field, hwnd: int):
-    if f.ctrl == Ctrl.Bool:
-        return w.user32.SendMessageW(hwnd, w.BM_GETCHECK, 0, 0) == 1
-    if f.ctrl == Ctrl.Choice:
-        i = w.user32.SendMessageW(hwnd, w.CB_GETCURSEL, 0, 0)
-        i = max(0, min(int(i), len(f.opts) - 1))
-        return f.opts[i]
-    buf = (ctypes.c_wchar * 256)()
-    w.user32.SendMessageW(hwnd, w.WM_GETTEXT, 256, ctypes.addressof(buf))
-    text = buf.value.strip()
-    if f.ctrl == Ctrl.Path:
-        # 容忍「复制文件地址」带上的引号；留空即清除
-        return text.strip('"').strip()
-    if f.ctrl == Ctrl.Num:
-        try:
-            v = float(text)
-        except ValueError:
-            raise ValueError(f"「{f.label}」需要数字，当前是 {text!r}")
-        return int(v) if abs(v - round(v)) < 1e-9 and abs(v) < 9e15 else v
-    if f.ctrl == Ctrl.Color:
-        if parse_color(text) is None:
-            raise ValueError(f"「{f.label}」需要 #RRGGBB 或 #RRGGBBAA，当前是 {text!r}")
-        return text
-    return text
-
-
-_VIDEO_FILTER = (
-    "视频文件\x00*.mp4;*.mkv;*.avi;*.webm;*.mov;*.flv;*.m4v;*.wmv;"
-    "*.ts;*.m2ts\x00所有文件\x00*.*\x00\x00")
-
-
-def _browse_for(ps: PanelState, parent: int, idx: int):
-    """「浏览…」按钮：弹出视频文件对话框，选中后回填对应文本框。"""
-    if not (0 <= idx < len(ps.ctrls)):
-        return
-    f, h_edit = ps.ctrls[idx]
-    filter_buf = ctypes.create_unicode_buffer(_VIDEO_FILTER)
-    file_buf = ctypes.create_unicode_buffer(1024)
-    # 以当前文本框内容为初始值（路径含目录时对话框直接落在该目录）
-    cur = (ctypes.c_wchar * 1024)()
-    w.user32.SendMessageW(h_edit, w.WM_GETTEXT, 1024,
-                          ctypes.addressof(cur))
-    if cur.value:
-        file_buf.value = cur.value
-    ofn = w.OPENFILENAMEW()
-    ofn.lStructSize = ctypes.sizeof(w.OPENFILENAMEW)
-    ofn.hwndOwner = parent
-    ofn.hInstance = hinst_holder[0]
-    ofn.lpstrFilter = ctypes.cast(filter_buf, ctypes.c_void_p)
-    ofn.lpstrFile = ctypes.cast(file_buf, ctypes.c_void_p)
-    ofn.nMaxFile = len(file_buf)
-    ofn.lpstrTitle = "选择视频文件"
-    ofn.Flags = (w.OFN_FILEMUSTEXIST | w.OFN_PATHMUSTEXIST |
-                 w.OFN_HIDEREADONLY)
-    if w.comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
-        w.user32.SetWindowTextW(h_edit, file_buf.value)
-
-
 def _set_path(obj: dict, keys: list, v):
     cur = obj
     for k in keys[:-1]:
@@ -610,117 +340,29 @@ def _set_path(obj: dict, keys: list, v):
     cur[keys[-1]] = v
 
 
-def _do_save(hwnd, ps: PanelState):
-    # 深拷贝：root 是嵌套 dict
-    root = json.loads(json.dumps(ps.root))
-    for f, h in ps.ctrls:
+class Panel:
+    """设置面板的进程管理壳：面板永远在独立进程（tkinter）里跑。
+
+    渲染器主循环持有一个实例；open() 幂等——已开着不重复拉起，
+    面板进程自身也有互斥量兜底（重复拉起会自动激活旧窗口并退出）。
+    """
+
+    def __init__(self):
+        self._proc: subprocess.Popen | None = None
+        self.hwnd = 0  # 兼容旧接口；tkinter 面板不暴露 hwnd，恒为 0
+
+    def mark_closed(self, hwnd: int):
+        """兼容旧 WM_SETTINGS_CLOSED 路径；tkinter 面板独立进程后不会触发。"""
+
+    def open(self, theme=None):
+        if self._proc is not None and self._proc.poll() is None:
+            return  # 自己拉起的还在跑
+        from .control import panel_argv, RENDERER_DIR
+        argv, cwd = panel_argv()
         try:
-            v = _read_ctrl(f, h)
-        except ValueError as e:
-            w.user32.MessageBoxW(hwnd, str(e), "无法保存",
-                                 w.MB_OK | w.MB_ICONWARNING)
-            return
-        if f.global_:
-            keys = (["global", f.key] if f.seg == "global"
-                    else ["global", f.seg, f.key])
-        elif f.seg == "@effect":
-            keys = ["effect"]
-        else:
-            keys = [ps.effect_id, f.seg, f.key]
-        _set_path(root, keys, v)
-    try:
-        write_theme_atomic(ps.path, root)
-    except OSError as e:
-        w.user32.MessageBoxW(hwnd, f"写文件失败: {e}", "设置",
-                             w.MB_OK | w.MB_ICONWARNING)
-        return
-    ps.root = root
-    new_id = str(root.get("effect", "cover_fade"))
-    w.user32.SetWindowTextW(hwnd, "歌词壁纸设置 — 已保存 ✓")
-    if new_id != ps.effect_id:
-        ps.effect_id = new_id
-        _repopulate(hwnd, ps)
-
-
-def _add_buttons(hwnd, ps: PanelState):
-    dpi = w.user32.GetDpiForSystem()
-    s = lambda v: _scale(v, dpi)
-    bw = s(110)
-    bh = s(26)
-    by = s(_content_height(ps.effect_id) + 10)
-    cw = s(_content_width()) + s(28)
-    hinst = w.kernel32.GetModuleHandleW(None)
-    _mk(hwnd, "BUTTON", "保存并应用",
-        w.WS_CHILD | w.WS_VISIBLE | w.WS_TABSTOP | w.BS_PUSHBUTTON, 0,
-        cw - s(14) - bw * 2 - s(10), by, bw, bh, IDC_SAVE, hinst, ps.font)
-    _mk(hwnd, "BUTTON", "关闭",
-        w.WS_CHILD | w.WS_VISIBLE | w.WS_TABSTOP | w.BS_PUSHBUTTON, 0,
-        cw - s(14) - bw, by, bw, bh, IDC_CLOSE, hinst, ps.font)
-
-
-def _resize_panel(hwnd, effect_id: str):
-    dpi = w.user32.GetDpiForSystem()
-    s = lambda v: _scale(v, dpi)
-    rc = w.RECT(0, 0, s(_content_width()),
-                s(_content_height(effect_id) + 46))
-    w.user32.AdjustWindowRectEx(ctypes.byref(rc),
-                                w.WS_CAPTION | w.WS_SYSMENU | w.WS_MINIMIZEBOX,
-                                False, w.WS_EX_TOOLWINDOW)
-    cur = w.RECT()
-    w.user32.GetWindowRect(hwnd, ctypes.byref(cur))
-    w.user32.SetWindowPos(hwnd, 0, cur.left, cur.top,
-                          rc.right - rc.left, rc.bottom - rc.top,
-                          w.SWP_NOZORDER | w.SWP_NOACTIVATE)
-
-
-def _repopulate(hwnd, ps: PanelState):
-    kids = []
-
-    @w.WNDENUMPROC
-    def collect(h, lp):
-        kids.append(h)
-        return True
-    w.user32.EnumChildWindows(hwnd, collect, 0)
-    for k in kids:
-        w.user32.DestroyWindow(k)
-    ps.ctrls.clear()
-    dpi = w.user32.GetDpiForSystem()
-    _build_controls(hwnd, ps, dpi, hinst_holder[0])
-    _add_buttons(hwnd, ps)
-    _resize_panel(hwnd, ps.effect_id)
-
-
-def _create_window(theme) -> int:
-    global hinst_holder
-    hinst = w.kernel32.GetModuleHandleW(None)
-    hinst_holder[0] = hinst
-    _register_class(hinst)
-    dpi = w.user32.GetDpiForSystem()
-
-    ps = PanelState(theme.path, theme.effect_id,
-                    json.loads(json.dumps(theme.root)))
-    ps.font = _make_font(dpi, w.FW_NORMAL)
-    ps.font_bold = _make_font(dpi, 650)
-
-    style = w.WS_CAPTION | w.WS_SYSMENU | w.WS_MINIMIZEBOX
-    ex = w.WS_EX_TOOLWINDOW
-    s = lambda v: _scale(v, dpi)
-    client_w = s(_content_width())
-    client_h = s(_content_height(ps.effect_id) + 46)
-    rc = w.RECT(0, 0, client_w, client_h)
-    w.user32.AdjustWindowRectEx(ctypes.byref(rc), style, False, ex)
-    sw = w.user32.GetSystemMetrics(w.SM_CXSCREEN)
-    sh = w.user32.GetSystemMetrics(w.SM_CYSCREEN)
-    ww = rc.right - rc.left
-    wh = rc.bottom - rc.top
-    x = max(0, (sw - ww) // 2)
-    y = max(0, (sh - wh) // 3)
-
-    _pending_panels[id(ps)] = ps
-    hwnd = w.user32.CreateWindowExW(
-        ex, CLASS, "歌词壁纸设置", style, x, y, ww, wh,
-        0, 0, hinst, ctypes.c_void_p(id(ps)))
-    if not hwnd:
-        _pending_panels.pop(id(ps), None)
-        return 0
-    return hwnd
+            self._proc = subprocess.Popen(
+                argv, cwd=cwd,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=0x08000000)  # CREATE_NO_WINDOW
+        except OSError as e:
+            print(f"[settings] 面板启动失败: {e}", flush=True)

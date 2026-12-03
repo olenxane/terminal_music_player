@@ -18,7 +18,8 @@ from ._lyric_pair import (ID_CUR, ID_NEXT, ID_OLD_CUR, ID_OLD_NEXT,
 ID_DRAW = "video_draw"
 
 # 无帧时的提示文字：未配置时给指引，其余透传解码器错误
-HINT_NO_PATH = "视频壁纸未配置：托盘「设置」→「视频」→「浏览…」选择本地视频文件"
+HINT_NO_PATH = ("视频壁纸未配置：托盘「打开壁纸设置面板…」→ 方案选 "
+                "video_wallpaper →「视频」组「浏览…」选择本地视频文件")
 
 
 class Params:
@@ -63,7 +64,9 @@ class VideoWallpaper:
             ("video.loop", ParamTy.Bool, True),
             ("video.dim", ParamTy.Number, 0.25),
             ("video.fps", ParamTy.Number, 0),
-            ("lyric.enabled", ParamTy.Bool, True),
+            # 键名必须与 lyrics_theme.json / 设置面板一致：video.lyric_enabled
+            # （曾误写 lyric.enabled，导致面板「歌词显示」开关永不生效）
+            ("video.lyric_enabled", ParamTy.Bool, True),
         ] + schema_items(38))
 
     def configure(self, params: dict) -> bool:
@@ -79,7 +82,7 @@ class VideoWallpaper:
         p.loop = merged_bool(merged, "video.loop")
         p.dim = max(0.0, min(1.0, num("video.dim")))
         p.fps = max(0.0, min(240.0, num("video.fps")))
-        p.lyric_enabled = merged_bool(merged, "lyric.enabled")
+        p.lyric_enabled = merged_bool(merged, "video.lyric_enabled")
         self.p = p
         self.lyr.cfg = LyricCfg(merged)
         if self._ctx is not None:
