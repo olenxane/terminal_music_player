@@ -128,17 +128,22 @@ class LoudnessAnalyzer:
     def measure_dual(self, audio_path: str, fs: int, channels: int,
                      headers: dict | None = None,
                      cancel_event: Optional[threading.Event] = None,
-                     fx_process: Optional[Callable] = None) -> tuple:
+                     fx_process: Optional[Callable] = None,
+                     resampler: str = "swr") -> tuple:
         """一次解码同时测量干信号与过效果链后的湿信号响度。
+
+        fs 为测量（=播放输出）采样率：解码侧按 fs 预采样，保证 K-weighting
+        计量口径与实际播放一致。
         fx_process(block)->block 为效果链离线回调（不含响度补偿与限幅后的 makeup），
         返回 (dry_lufs, wet_lufs)；效果链失败时 wet 为 -inf。"""
         return self._measure_stream(audio_path, fs, channels,
-                                    headers, cancel_event, fx_process)
+                                    headers, cancel_event, fx_process, resampler)
 
     def _measure_stream(self, audio_path: str, fs: int, channels: int,
                         headers: dict | None,
                         cancel_event: Optional[threading.Event],
-                        fx_process: Optional[Callable]) -> tuple:
+                        fx_process: Optional[Callable],
+                        resampler: str = "swr") -> tuple:
         if not _HAS_SCIPY:
             return float("-inf"), float("-inf")
 
@@ -164,7 +169,8 @@ class LoudnessAnalyzer:
         overlap_buf_w = np.zeros((0, channels), dtype=np.float32)
 
         try:
-            f = FFmpegAudioFile(audio_path, headers=headers)
+            f = FFmpegAudioFile(audio_path, headers=headers,
+                                target_samplerate=fs, resampler=resampler)
         except Exception:
             return float("-inf"), float("-inf")
 

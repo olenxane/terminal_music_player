@@ -126,6 +126,7 @@ class ConfigGUI:
         self._collect_theme()
         self._collect_spectrum_lyrics()
         self._collect_dsp()
+        self._collect_playout()
         self._collect_dirs()
         self._collect_online()
         self._collect_keybindings()
@@ -143,6 +144,7 @@ class ConfigGUI:
         self._build_theme_tab(notebook)
         self._build_spectrum_tab(notebook)
         self._build_dsp_tab(notebook)
+        self._build_playout_tab(notebook)
         self._build_dirs_tab(notebook)
         self._build_online_tab(notebook)
         self._build_keybind_tab(notebook)
@@ -176,10 +178,27 @@ class ConfigGUI:
         ttk.Checkbutton(top, text="启用均衡器", variable=eq_enabled).pack(side="left", padx=12)
         self._eq_enabled_var = eq_enabled
 
+        eq_raw = self.raw.get("equalizer", {})
+
+        # 前级增益 + AutoEq 预设导入（可选增强；预设存在时接管下方滑块参数）
+        extra = ttk.Frame(frame)
+        extra.pack(fill="x", padx=8, pady=(0, 2))
+        ttk.Label(extra, text="前级增益 (dB):").pack(side="left")
+        self._eq_preamp = tk.DoubleVar(value=float(eq_raw.get("preamp_db", 0.0) or 0.0))
+        ttk.Spinbox(extra, from_=-24, to=24, increment=0.5,
+                    textvariable=self._eq_preamp, width=7).pack(side="left", padx=4)
+        ttk.Label(extra, text="AutoEq 预设 (ParametricEQ.txt):").pack(
+            side="left", padx=(14, 0))
+        self._eq_autoeq_file = tk.StringVar(
+            value=str(eq_raw.get("autoeq_file", "") or ""))
+        ttk.Entry(extra, textvariable=self._eq_autoeq_file, width=44).pack(
+            side="left", padx=4, fill="x", expand=True)
+        ttk.Button(extra, text="浏览…", command=self._pick_autoeq_file).pack(side="left")
+        ttk.Label(extra, text="预设存在时覆盖频段/Q/前级，按 r 热重载生效",
+                  font=("", 8)).pack(side="left", padx=4)
+
         bands_frame = ttk.Frame(frame)
         bands_frame.pack(fill="both", expand=True, padx=8, pady=8)
-
-        eq_raw = self.raw.get("equalizer", {})
         preset_name = eq_raw.get("preset", "custom")
         config_presets = eq_raw.get("presets", {})
         if preset_name != "custom" and preset_name in config_presets:
@@ -275,6 +294,13 @@ class ConfigGUI:
             self._preset_var.set("custom")
             self._refresh_preset_values()
 
+    def _pick_autoeq_file(self):
+        path = filedialog.askopenfilename(
+            title="选择 AutoEq 参量均衡预设（ParametricEQ.txt）",
+            filetypes=[("AutoEq 预设", "*.txt"), ("所有文件", "*.*")])
+        if path:
+            self._eq_autoeq_file.set(path)
+
     def _collect_eq(self):
         eq = self.raw.setdefault("equalizer", {})
         eq["enabled"] = self._eq_enabled_var.get()
@@ -286,6 +312,8 @@ class ConfigGUI:
             q_values[freq] = round(float(self._spins_q[i].get()), 2)
         eq["bands"] = bands
         eq["q_values"] = q_values
+        eq["preamp_db"] = round(float(self._eq_preamp.get()), 2)
+        eq["autoeq_file"] = self._eq_autoeq_file.get().strip()
 
     # --- 主题 Tab ---
     def _build_theme_tab(self, notebook: ttk.Notebook):
@@ -637,6 +665,25 @@ class ConfigGUI:
         ttk.Spinbox(loud, from_=-30, to=-8, increment=1,
                     textvariable=self._dsp_loud_target, width=8).grid(
             row=1, column=1, sticky="w")
+        ttk.Label(loud, text="增益来源:").grid(row=2, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_loud_source = tk.StringVar(
+            value=dsp.get("loudness", {}).get("source", "analysis"))
+        ttk.Combobox(loud, textvariable=self._dsp_loud_source, state="readonly",
+                     width=14, values=("analysis", "replaygain")).grid(
+            row=2, column=1, sticky="w")
+        ttk.Label(loud, text="replaygain=优先读文件 RG 标签（无标签自动回退实测）",
+                  font=("", 8)).grid(row=2, column=2, sticky="w", padx=4)
+        ttk.Label(loud, text="RG 参考响度 (LUFS):").grid(row=3, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_loud_rg_ref = tk.DoubleVar(
+            value=dsp.get("loudness", {}).get("rg_reference_lufs", -18.0))
+        ttk.Spinbox(loud, from_=-24, to=-12, increment=1,
+                    textvariable=self._dsp_loud_rg_ref, width=8).grid(
+            row=3, column=1, sticky="w")
+        self._dsp_loud_cache = tk.BooleanVar(
+            value=bool(dsp.get("loudness", {}).get("cache", True)))
+        ttk.Checkbutton(loud, text="结果缓存（同一首曲子再次播放增益即时生效，消除起播延迟）",
+                        variable=self._dsp_loud_cache).grid(
+            row=4, column=0, columnspan=3, sticky="w", padx=4, pady=2)
 
         # ---- 虚拟低音 ----
         vbe = ttk.LabelFrame(frame, text="虚拟低音增强 (VBE)")
@@ -714,6 +761,9 @@ class ConfigGUI:
         dsp = self.raw.setdefault("dsp", {})
         dsp.setdefault("loudness", {})["enabled"] = self._dsp_loud_enabled.get()
         dsp["loudness"]["target_lufs"] = self._dsp_loud_target.get()
+        dsp["loudness"]["source"] = self._dsp_loud_source.get()
+        dsp["loudness"]["rg_reference_lufs"] = self._dsp_loud_rg_ref.get()
+        dsp["loudness"]["cache"] = bool(self._dsp_loud_cache.get())
         dsp.setdefault("vbe", {})["enabled"] = self._dsp_vbe_enabled.get()
         dsp["vbe"]["gain_db"] = self._dsp_vbe_gain.get()
         dsp.setdefault("limiter", {})["enabled"] = self._dsp_lim_enabled.get()
@@ -728,6 +778,79 @@ class ConfigGUI:
         wid["width"] = round(self._dsp_wid_width.get(), 2)
         wid["hp_freq_hz"] = self._dsp_wid_hp.get()
         wid["room_mix"] = round(self._dsp_wid_room.get(), 3)
+
+    # --- 播放与输出 Tab ---
+    def _build_playout_tab(self, notebook: ttk.Notebook):
+        frame = ttk.Frame(notebook)
+        notebook.add(frame, text="播放与输出")
+        pb = self.raw.get("playback", {}) or {}
+        out = self.raw.get("output", {}) or {}
+
+        # ---- 输出链路 ----
+        of = ttk.LabelFrame(frame, text="输出链路（Windows 共享模式，不影响其他应用播放）")
+        of.pack(fill="x", padx=8, pady=4)
+        ttk.Label(of, text="采样率策略:").grid(row=0, column=0, sticky="w", padx=4, pady=2)
+        self._out_mode = tk.StringVar(value=out.get("samplerate_mode", "auto"))
+        ttk.Combobox(of, textvariable=self._out_mode, state="readonly",
+                     width=10, values=("auto", "device")).grid(
+            row=0, column=1, sticky="w")
+        ttk.Label(of, text="device=解码侧重采样到设备混音率，混音器直通（避免系统二次 SRC）",
+                  font=("", 8)).grid(row=0, column=2, sticky="w", padx=4)
+        ttk.Label(of, text="重采样器:").grid(row=1, column=0, sticky="w", padx=4, pady=2)
+        self._out_resampler = tk.StringVar(value=out.get("resampler", "swr"))
+        ttk.Combobox(of, textvariable=self._out_resampler, state="readonly",
+                     width=10, values=("swr", "soxr")).grid(
+            row=1, column=1, sticky="w")
+        ttk.Label(of, text="soxr 质量更高；ffmpeg 未编译 libsoxr 时自动回退 swr",
+                  font=("", 8)).grid(row=1, column=2, sticky="w", padx=4)
+        ttk.Label(of, text="设备混音率 (0=自动探测):").grid(
+            row=2, column=0, sticky="w", padx=4, pady=2)
+        self._out_rate = tk.IntVar(value=int(out.get("device_rate", 0) or 0))
+        ttk.Spinbox(of, from_=0, to=768000, increment=1000,
+                    textvariable=self._out_rate, width=9).grid(
+            row=2, column=1, sticky="w")
+
+        # ---- 播放 ----
+        pf = ttk.LabelFrame(frame, text="播放")
+        pf.pack(fill="x", padx=8, pady=4)
+        self._pb_gapless = tk.BooleanVar(value=bool(pb.get("gapless", False)))
+        ttk.Checkbutton(pf, text="无缝播放（曲尾预启动下一首解码；自动切曲生效，手动 n/p 仍淡入）",
+                        variable=self._pb_gapless).grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=4, pady=2)
+        self._pb_mono = tk.BooleanVar(value=bool(pb.get("mono", False)))
+        ttk.Checkbutton(pf, text="单声道混音", variable=self._pb_mono).grid(
+            row=1, column=0, sticky="w", padx=4, pady=2)
+        self._pb_balance = tk.DoubleVar(value=float(pb.get("balance", 0.0) or 0.0))
+        ttk.Label(pf, text="声道平衡:").grid(row=2, column=0, sticky="w", padx=4, pady=2)
+        bal_scale = ttk.Scale(pf, from_=-1.0, to=1.0, orient="horizontal",
+                              variable=self._pb_balance, length=200)
+        bal_scale.grid(row=2, column=1, sticky="w", padx=4)
+        self._pb_balance_label = ttk.Label(pf, text=f"{self._pb_balance.get():+.2f}", width=6)
+        self._pb_balance_label.grid(row=2, column=2, sticky="w")
+        bal_scale.configure(command=self._on_balance_change)
+        ttk.Label(pf, text="左 ← 0 → 右", font=("", 8)).grid(
+            row=2, column=3, sticky="w", padx=4)
+        self._pb_chain_info = tk.BooleanVar(value=bool(pb.get("show_chain_info", False)))
+        ttk.Checkbutton(pf, text="界面显示音频链路信息行（采样率/重采样/DSP 模块/增益）",
+                        variable=self._pb_chain_info).grid(
+            row=3, column=0, columnspan=3, sticky="w", padx=4, pady=2)
+
+    def _on_balance_change(self, value):
+        try:
+            self._pb_balance_label.config(text=f"{float(value):+.2f}")
+        except Exception:
+            pass
+
+    def _collect_playout(self):
+        pb = self.raw.setdefault("playback", {})
+        pb["gapless"] = bool(self._pb_gapless.get())
+        pb["mono"] = bool(self._pb_mono.get())
+        pb["balance"] = round(float(self._pb_balance.get()), 2)
+        pb["show_chain_info"] = bool(self._pb_chain_info.get())
+        out = self.raw.setdefault("output", {})
+        out["samplerate_mode"] = self._out_mode.get()
+        out["resampler"] = self._out_resampler.get()
+        out["device_rate"] = int(self._out_rate.get())
 
     # --- 音频目录 Tab ---
     def _build_dirs_tab(self, notebook: ttk.Notebook):

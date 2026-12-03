@@ -268,6 +268,37 @@ def _render_lyrics_line(lyrics_data, position_ms: int, theme, width: int) -> Tex
     return Text(_fit_text(content, width), style=theme.lyric_current)
 
 
+def _render_chain_info_line(player, theme, width: int) -> Text:
+    """可选链路信息行（playback.show_chain_info）：采样率/重采样/模块/增益一览"""
+    try:
+        info = player.chain_info()
+    except Exception:
+        return Text("", style=theme.dim)
+    parts = []
+    src = int(info.get("source_rate") or 0)
+    out = int(info.get("out_rate") or 0)
+    if info.get("resampled") and src > 0 and out > 0:
+        parts.append(f"{src / 1000:g}k→{out / 1000:g}k {info.get('resampler') or 'swr'}")
+    elif out > 0:
+        parts.append(f"{out / 1000:g}k 直通")
+    mods = info.get("modules") or []
+    parts.append("+".join(mods) if mods else "DSP关")
+    preamp = info.get("eq_preamp_db")
+    if preamp:
+        parts.append(f"pre{preamp:+.1f}dB")
+    gain = info.get("gain_db") or 0.0
+    if abs(gain) >= 0.05:
+        parts.append(f"gain{gain:+.1f}dB")
+    if info.get("mono"):
+        parts.append("单声道")
+    elif info.get("balance"):
+        parts.append(f"平衡{info['balance']:+.1f}")
+    if info.get("gapless_ready"):
+        parts.append("无缝✓")
+    text = "⚙ " + " · ".join(parts)
+    return Text(_fit_text(text, width), style=theme.dim)
+
+
 def build_compact_ui(cfg, track, player, spectrum_levels, lyrics_data,
                      playlist, spectrum_on: bool, width: int = 50,
                      status: str = "") -> Group:
@@ -280,6 +311,10 @@ def build_compact_ui(cfg, track, player, spectrum_levels, lyrics_data,
     lyrics = _render_lyrics_line(lyrics_data, pos_ms, theme, width)
 
     rows = [title, progress, lyrics]
+
+    # 可选链路信息行（playback.show_chain_info，默认关闭不改变布局）
+    if getattr(cfg.playback, "show_chain_info", False):
+        rows.append(_render_chain_info_line(player, theme, width))
 
     if not spectrum_on or cfg.spectrum.height < 1:
         if status:

@@ -13,7 +13,7 @@ from rich.console import Console
 from rich.live import Live
 
 from .config import load_config, reload_config, ConfigError
-from .player import Player, PlayState
+from .player import Player, PlayState, EqSpec
 from .playlist import Playlist
 from .spectrum import SpectrumAnalyzer
 from .lyrics import load_lyrics
@@ -74,11 +74,11 @@ def _ensure_unicode_stdout() -> None:
             return
         try:
             "▀▄█♪".encode(enc)
-            return  # 当前编码能表示界面字符，不动
+            return
         except (LookupError, UnicodeEncodeError):
             pass
         if out.isatty():
-            return  # 真控制台出现非 utf-8 编码（legacy stdio），不动以免中文乱码
+            return
         out.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
@@ -121,7 +121,21 @@ class App:
             volume=self.cfg.playback.default_volume,
             on_track_end=self._on_track_end,
             dsp_config=self.cfg.dsp,
+            output_config=self.cfg.dsp.output,
+            gapless=self.cfg.playback.gapless,
+            balance=self.cfg.playback.balance,
+            mono=self.cfg.playback.mono,
+            next_provider=self._gapless_next_provider,
+            on_track_boundary=self._on_gapless_boundary,
+            loudness_cache=self._make_loudness_cache(),
+            fade_ms=self.cfg.playback.fade_ms,
         )
+        for w in self.cfg.equalizer.warnings:
+            log_warning(f"equalizer 配置告警: {w}")
+        if (self.cfg.dsp.output.samplerate_mode == "device"
+                and self.cfg.dsp.output.resampler == "soxr"):
+            from .ffmpeg_decoder import aresample_soxr_available as _soxr_probe
+            threading.Thread(target=_soxr_probe, daemon=True).start()
 
         self.current_track = None
         self.lyrics_data = None
@@ -219,6 +233,37 @@ class App:
         if self.current_track.duration_sec > 0:
             self.stats.add_seconds(self.current_track.duration_sec)
 
+    def _make_loudness_cache(self):
+        """响度结果缓存（config 同目录 loudness_cache.json）。"""
+        from .loudness_cache import LoudnessCache
+        cache_dir = os.path.dirname(os.path.abspath(self.cfg.path)) or "."
+        return LoudnessCache(
+            os.path.join(cache_dir, "loudness_cache.json"),
+            write_enabled=bool(self.cfg.dsp.loudness.cache))
+
+    def _eq_params(self):
+        """EQ 参数三元组 (增益, Q, 规格)：AutoEq 预设存在时由预设接管频点/类型/前级"""
+        eq = self.cfg.equalizer
+        if eq.autoeq_bands:
+            bands = [b.gain_db for b in eq.autoeq_bands]
+            qs = [b.q for b in eq.autoeq_bands]
+            spec = EqSpec(center_hz=[b.freq for b in eq.autoeq_bands],
+                          band_types=[b.type for b in eq.autoeq_bands],
+                          preamp_db=eq.autoeq_preamp_db)
+            return bands, qs, spec
+        return (list(eq.bands_db), list(eq.q_values),
+                EqSpec(center_hz=None, band_types=None, preamp_db=eq.preamp_db))
+
+    def _preprocess_ahead(self, depth: int = 3):
+        """深度前瞻预处理：把接下来 depth 首本地曲目送入响度测量管线。"""
+        try:
+            for idx in self.playlist.peek_ahead(depth):
+                path = self.playlist.tracks[idx]
+                if path:
+                    self.player.preprocess(path)
+        except Exception:
+            pass
+
     def _load_current_track(self):
         # 切歌前：上一首播放超过30秒才计入统计（歌曲名 + 总时长）
         self._record_stats_if_played()
@@ -237,9 +282,10 @@ class App:
             fuzzy_match=self.cfg.lyrics.fuzzy_match,
             fuzzy_threshold=self.cfg.lyrics.fuzzy_threshold,
         )
-        self.player.load(path, eq_bands=self.cfg.equalizer.bands_db,
-                         q_values=self.cfg.equalizer.q_values)
+        bands, qs, spec = self._eq_params()
+        self.player.load(path, eq_bands=bands, q_values=qs, eq_spec=spec)
         self._push_track()
+        self._preprocess_ahead()
 
     def _load_online_track(self, track: OnlineTrack):
         """加载在线歌曲：取直链（多线路）→ 逐线路流式播放 → 下载回退。
@@ -257,7 +303,8 @@ class App:
         headers = getattr(track, "stream_headers", None)
         filetype = "m4a" if track.platform == "bili" else "mp3"
         candidates = [url] + [u for u in (getattr(track, "stream_urls_backup", None) or []) if u]
-        eq = {"eq_bands": self.cfg.equalizer.bands_db, "q_values": self.cfg.equalizer.q_values}
+        bands, qs, spec = self._eq_params()
+        eq = {"eq_bands": bands, "q_values": qs, "eq_spec": spec}
 
         loaded_path = None
         # 第一轮：逐线路流式播放（ffmpeg 直接拉流）
@@ -487,6 +534,70 @@ class App:
         self._load_current_track()
         self.player.play()
 
+    def _gapless_next_provider(self):
+        """解码线程曲尾时调用：返回下一首本地曲目 (path, headers)，无法预测返回 None。"""
+        if self._online_current is not None:
+            return None
+        cand = self.playlist.peek_next()
+        if cand is None:
+            return None
+        path = self.playlist.tracks[cand]
+        if not path:
+            return None
+        return path, None
+
+    def _on_gapless_boundary(self, preloaded_path, prev_path,
+                             prev_listened_sec, prev_duration_sec, gen):
+        """gapless 无缝换曲边界回调"""
+        try:
+            if gen != getattr(self.player, "_playback_generation", gen):
+                return  # 用户已手动切曲：自动簿记作废，防 playlist 双重前进
+            if prev_listened_sec >= 30 and self.current_track is not None:
+                platform = ("local" if self._online_current is None
+                            else self._online_current.platform)
+                self.stats.record_song(self.current_track.title,
+                                       artist=self.current_track.artist,
+                                       platform=platform)
+                if self.current_track.duration_sec > 0:
+                    self.stats.add_seconds(self.current_track.duration_sec)
+            self._cleanup_temp_file()
+            self._online_current = None
+            if self.playlist.has_queue():
+                # 出曲先入历史缓冲栈
+                self._leave_current_to_history()
+                item = self.playlist.next_from_queue()
+                item_path = item if isinstance(item, str) else None
+                if item_path != preloaded_path:
+                    self._online_current = (item
+                                            if isinstance(item, OnlineTrack)
+                                            else None)
+                    self._load_current_track()
+                    self.player.play()
+                    return
+            else:
+                self.playlist.consume_next()
+                if self.playlist.current != preloaded_path:
+                    self._load_current_track()
+                    self.player.play()
+                    return
+            self.current_track = read_metadata(preloaded_path)
+            self.lyrics_data = load_lyrics(
+                preloaded_path,
+                lyrics_dir=self.cfg.lyrics.lyrics_dir,
+                fuzzy_match=self.cfg.lyrics.fuzzy_match,
+                fuzzy_threshold=self.cfg.lyrics.fuzzy_threshold,
+            )
+            self._push_track()
+            # 统一预处理管线：无缝换曲后深度前瞻新的后续曲目
+            self._preprocess_ahead()
+        except Exception:
+            log_exception("gapless 边界簿记失败，回退完整加载")
+            try:
+                self._load_current_track()
+                self.player.play()
+            except Exception:
+                pass
+
     # ---------------- 播放控制 ----------------
     def play_pause(self):
         if self.player.state == PlayState.STOPPED:
@@ -570,17 +681,23 @@ class App:
         self.spectrum.smoothing = self.cfg.spectrum.smoothing
         self.spectrum.min_db = self.cfg.spectrum.min_db
         self.spectrum.max_db = self.cfg.spectrum.max_db
-        if self.player.equalizer:
-            self.player.set_eq_bands(self.cfg.equalizer.bands_db,
-                                     q_values=self.cfg.equalizer.q_values)
+        for w in self.cfg.equalizer.warnings:
+            log_warning(f"equalizer 配置告警: {w}")
         # DSP 配置整体热替换：重建模块、按新 chain 生效并重新分析电平匹配
         if self.cfg.dsp.chain_invalid:
             log_warning(f"dsp.chain 含未知模块已忽略: {self.cfg.dsp.chain_invalid}")
+        bands, qs, spec = self._eq_params()
         self.player.apply_dsp_config(
             self.cfg.dsp,
-            eq_bands=self.cfg.equalizer.bands_db,
-            q_values=self.cfg.equalizer.q_values,
+            eq_bands=bands,
+            q_values=qs,
+            eq_spec=spec,
         )
+        # 输出链路 / 声道控制 / gapless 开关热同步（输出率策略下次 load 生效）
+        self.player.set_output_config(self.cfg.dsp.output)
+        self.player.set_balance(self.cfg.playback.balance)
+        self.player.set_mono(self.cfg.playback.mono)
+        self.player.gapless_enabled = self.cfg.playback.gapless
         # 同步在线音质
         self.online_mgr._qq_quality = self.cfg.online_music.qq_quality
         self.online_mgr._wy_quality = self.cfg.online_music.wy_quality
@@ -1159,6 +1276,19 @@ class App:
             data = {"items": [], "has_more": False}
         self._bili_load_result = (kind, data, page)
 
+    def _append_unique_online_tracks(self, items):
+        """追加在线曲目并按平台与歌曲 ID 去重"""
+        existing = {
+            (getattr(track, "platform", ""), str(getattr(track, "song_id", "")))
+            for track in self._online_tracks
+        }
+        for track in items:
+            key = (getattr(track, "platform", ""), str(getattr(track, "song_id", "")))
+            if key in existing:
+                continue
+            existing.add(key)
+            self._online_tracks.append(track)
+
     def _tick_bili_load_more(self):
         """主循环每帧调用：应用后台加载的下一页结果（追加到当前列表）"""
         if not self._bili_load_result:
@@ -1173,7 +1303,7 @@ class App:
             self._bili_home_loading = False
             # 仅当仍停留在对应视图时追加，避免串列表
             if self._online_view == online_ui.VIEW_BILI_RECOMMEND:
-                self._online_tracks.extend(items)
+                self._append_unique_online_tracks(items)
         elif kind == "search":
             self._bili_search_loading = False
             # 代际匹配（期间用户没输入新关键词）且仍在搜索视图才追加
@@ -1181,7 +1311,7 @@ class App:
                     and self._online_view == online_ui.VIEW_BILI_SEARCH):
                 self._bili_search_page = page
                 self._bili_search_has_more = has_more
-                self._online_tracks.extend(items)
+                self._append_unique_online_tracks(items)
         else:
             self._bili_fav_page = page
             self._bili_fav_has_more = has_more
@@ -1191,7 +1321,7 @@ class App:
             if (self._online_view == online_ui.VIEW_SONG_LIST and self._bili_fav_fid
                     and self._online_tracks
                     and getattr(self._online_tracks[0], "platform", "") == "bili"):
-                self._online_tracks.extend(items)
+                self._append_unique_online_tracks(items)
 
     def _qq_login_check_worker(self):
         """QQ音乐 MOBILE 走 MQTT 阻塞式轮询（最多120s），放后台线程"""
@@ -1540,14 +1670,16 @@ class App:
         finally:
             self._download_running = False
 
-    def _download_online_track(self, track: OnlineTrack) -> str:
-        """取直链（含备用线路）流式下载到目标目录，写入标签/封面/歌词，返回文件路径，失败返回空"""
+    def _download_online_track(self, track: OnlineTrack) -> tuple[str, str]:
+        """取直链（含备用线路）流式下载到目标目录，写入标签/封面/歌词。
+
+        返回 (文件路径, 结果说明)；失败时两者均为空字符串。"""
         import re
         import requests
         url = self.online_mgr.get_play_url(track)
         if not url:
             log_error(f"下载失败（获取URL失败）: {track.title}")
-            return ""
+            return "", ""
         candidates = [url] + [u for u in (getattr(track, "stream_urls_backup", None) or []) if u]
         headers = getattr(track, "stream_headers", None)
 
@@ -1563,7 +1695,7 @@ class App:
             os.makedirs(out_dir, exist_ok=True)
         except OSError as e:
             log_warning(f"创建下载目录失败: {out_dir} - {e}")
-            return ""
+            return "", ""
 
         base = re.sub(r'[\\/:*?"<>|\r\n\t]', "_", f"{track.title} - {track.artist}").strip() or track.song_id
         for cand in candidates:
@@ -1928,6 +2060,7 @@ class App:
         self._cleanup_temp_file()
         self.online_mgr.shutdown()
         self.player.stop()
+        self.player.shutdown_pipeline()
         try:
             self.lyrics_bridge.broadcast({"type": "stop"})
             self.lyrics_bridge.close()
@@ -1969,6 +2102,7 @@ def main():
         app._cleanup_temp_file()
         app.online_mgr.shutdown()
         app.player.stop()
+        app.player.shutdown_pipeline()
         try:
             app.lyrics_bridge.broadcast({"type": "stop"})
             app.lyrics_bridge.close()

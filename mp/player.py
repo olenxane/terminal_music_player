@@ -8,13 +8,25 @@ DSP 链顺序由 dsp.chain 配置决定（每级可独立关闭），默认：
 响度/电平匹配增益以块内线性斜坡过渡，避免中途音量跳变。
 解码线程持有所有可能阻塞的操作（网络流读取、DSP 计算），
 音频回调仅从环形缓冲拷贝数据，欠载时输出静音并计数。
+
+可选增强（均由配置开关控制，默认关闭不影响原行为）：
+- output.samplerate_mode=device：解码侧重采样到设备混音率（soxr），
+  Windows 共享模式混音器直通，避免系统二次 SRC，且不影响其他应用播放；
+- playback.gapless：曲尾预启动下一首解码并无缝衔接（预热的边界帧号通过
+  环形缓冲的累计读写序号跟踪，跨界瞬间触发 on_track_boundary 回调）。
 """
 from __future__ import annotations
+import math
 import threading
+import time
+from dataclasses import dataclass
 from enum import Enum
-from typing import Optional, Callable
+from typing import Optional, Callable, TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import sounddevice as sd_type
 
 try:
     import sounddevice as sd
@@ -23,7 +35,17 @@ except ImportError:
 
 from .equalizer import Equalizer
 from .spectrum import SpectrumAnalyzer
-from .ffmpeg_decoder import FFmpegAudioFile, ffmpeg_available
+from .ffmpeg_decoder import FFmpegAudioFile, ffmpeg_available, probe_audio_info
+
+from collections import deque
+
+
+@dataclass
+class EqSpec:
+    """EQ 完整规格（AutoEq 导入时的频点/类型/前级增益；常规路径三者为空/0）"""
+    center_hz: Optional[list] = None
+    band_types: Optional[list] = None
+    preamp_db: float = 0.0
 
 # ---- 可选 DSP 模块（缺失/不可用不影响主播放链路） ----
 try:
@@ -62,6 +84,34 @@ class PlayState(Enum):
     PLAYING = "playing"
     PAUSED = "paused"
 
+_DEFAULT_CLIP_KNEE = float(10 ** (-0.5 / 20.0))
+
+
+def _soft_clip_inplace(out: np.ndarray, knee: float = _DEFAULT_CLIP_KNEE) -> None:
+    """软削波（就地）：|x| ≤ knee 逐样本不变，之上指数渐近饱和趋近 ±1。
+
+    传递函数（x > knee）：y = 1 − (1−knee)·e^(−(x−knee)/(1−knee))，
+    x=knee 处函数值与一阶导数都与直通段连续（C¹ 平滑），x→∞ 渐近 ±1
+    而永不达到——无硬平台、无折线转折。替代 np.clip 硬削：硬削在饱和点
+    折线转折、产生大量奇次谐波，是所有数字削波中可闻度最高的一种。
+    knee 取限幅器天花板时，限幅器输出的任何峰值都在直通区内，本级
+    对正常播放数学上零参与；仅音量 >1.0 或限幅关闭时的越限信号进入
+    饱和段。未越限时一次全块比较即返回。
+    """
+    knee = float(np.clip(knee, 0.5, 0.999))
+    mx = float(np.max(np.abs(out))) if out.size else 0.0
+    if mx <= knee:
+        return
+    a = np.abs(out)
+    over = a > knee
+    if not over.any():
+        return
+    x = out[over]
+    ax = a[over]
+    span = 1.0 - knee
+    sat = 1.0 - span * np.exp(-(ax - knee) / span)
+    out[over] = np.sign(x) * sat
+
 
 class _RingBuffer:
     """预分配环形缓冲（float32），解码线程写、音频回调读，Lock 保护。
@@ -76,6 +126,8 @@ class _RingBuffer:
         self._w = 0
         self._r = 0
         self.count = 0
+        self.total_written = 0
+        self.total_read = 0
 
     @property
     def available(self) -> int:
@@ -98,6 +150,7 @@ class _RingBuffer:
             self._buf[:n - first] = block[first:]
         self._w = (self._w + n) % self._cap
         self.count += n
+        self.total_written += n
 
     def read(self, frames: int) -> np.ndarray:
         """读取至多 frames 帧（跨环绕段自动拼接），不足时返回全部剩余"""
@@ -114,12 +167,34 @@ class _RingBuffer:
             out[first:] = self._buf[:n - first]
         self._r = (self._r + n) % self._cap
         self.count -= n
+        self.total_read += n
         return out
 
     def clear(self) -> None:
         self._r = 0
         self._w = 0
         self.count = 0
+        self.total_written = 0
+        self.total_read = 0
+
+    def fade_out_truncate(self, frames: int) -> None:
+        """未读存量只保留前 frames 帧并乘以 1→0 线性淡出斜坡，其余丢弃"""
+        n = min(frames, self.count)
+        if n <= 0:
+            self.count = 0
+            self._w = self._r
+            return
+        ramp = np.linspace(1.0, 0.0, n, dtype=np.float32)[:, np.newaxis]
+        # 未读区从读指针开始（环绕分两段处理）
+        if self._r + n <= self._cap:
+            self._buf[self._r:self._r + n] *= ramp
+        else:
+            first = self._cap - self._r
+            self._buf[self._r:] *= ramp[:first]
+            self._buf[:n - first] *= ramp[first:]
+        # 丢弃超出部分：收缩有效计数，写指针对齐到截断后的末尾
+        self.count = n
+        self._w = (self._r + n) % self._cap
 
 
 class Player:
@@ -130,7 +205,11 @@ class Player:
 
     def __init__(self, spectrum: SpectrumAnalyzer, block_size: int = 1024,
                  volume: float = 0.8, on_track_end: Optional[Callable] = None,
-                 dsp_config=None):
+                 dsp_config=None, output_config=None, gapless: bool = False,
+                 balance: float = 0.0, mono: bool = False,
+                 next_provider: Optional[Callable] = None,
+                 on_track_boundary: Optional[Callable] = None,
+                 loudness_cache=None, fade_ms: int = 150):
         if sd is None:
             raise RuntimeError(
                 "缺少音频依赖，请先安装: pip install sounddevice"
@@ -154,6 +233,28 @@ class Player:
         self.loudness_target_lufs = -16.0
         if dsp_config:
             self.loudness_target_lufs = dsp_config.loudness.target_lufs
+        # 链尾软削波直通区与限幅器基础阈值（音量感知缩放前的原始值）
+        self._clip_knee = _DEFAULT_CLIP_KNEE
+        self._lim_base_threshold = _DEFAULT_CLIP_KNEE
+        self._update_clip_knee()
+
+        # 输出链路配置（共享模式下的采样率策略/重采样器）
+        self.output_config = output_config
+        self._resampler_name = getattr(output_config, "resampler", "swr") or "swr"
+        self._device_rate_override = int(getattr(output_config, "device_rate", 0) or 0)
+        self._device_rate_mode = (getattr(output_config, "samplerate_mode", "auto")
+                                  == "device")
+        self._target_rate = 0          # >0 时解码侧重采样到该率（device 模式）
+        self._detected_rate = 0        # 探测到的设备混音率（0=未知）
+        # 声道控制（回调末端应用，不参与 DSP 链测量）
+        self.set_balance(balance)
+        self._mono_mix = bool(mono)
+        # gapless：曲尾预启动下一首解码
+        self.gapless_enabled = bool(gapless)
+        self.next_provider = next_provider
+        self.on_track_boundary = on_track_boundary
+        # 响度结果缓存：同文件再次播放增益即时生效（消除起播延迟）
+        self.loudness_cache = loudness_cache
 
         self.state = PlayState.STOPPED
         self.equalizer: Optional[Equalizer] = None
@@ -162,7 +263,7 @@ class Player:
         self.exciter = None
         self.widener = None
         self._file: Optional[FFmpegAudioFile] = None
-        self._stream: Optional[sd.OutputStream] = None
+        self._stream: Optional["sd_type.OutputStream"] = None
         self._lock = threading.Lock()
         self._frames_played = 0
         self._frames_listened = 0
@@ -176,6 +277,25 @@ class Player:
         self._eof_notified = False
         self._seek_target: Optional[int] = None
 
+        self._fade_ms = max(10, int(fade_ms))
+        self._gate = 1.0                  # 门控当前增益（回调写）
+        self._vol_applied = float(np.clip(volume, 0.0, 1.5))  # 音量斜坡当前值
+        self._engine_state = PlayState.STOPPED
+        self._engine_fadeout = False      # 用户已暂停、引擎淡出进行中
+        self._engine_draining = False     # stop 后存量淡出排空中（流延迟关闭）
+
+        # gapless 预热状态（解码线程写、回调读；主线程 load/stop 时复位）
+        self._preloaded_path: Optional[str] = None  # 已预热的下一首路径
+        self._boundary_write: Optional[int] = None  # 边界帧号（环形缓冲写入坐标）
+        self._boundary_fired = False                # 播放是否已跨过边界
+        self._pos_boundary: int = 0                 # 边界点在播放帧坐标下的位置
+        self._listened_boundary: int = 0            # 边界点在已听帧坐标下的位置
+        self._prev_path: str = ""                   # 上一曲路径（边界回调用）
+        self._prev_duration_sec: float = 0.0        # 上一曲时长（边界回调用）
+        self._prev_total_frames: int = 0            # 上一曲总帧数（段内 seek 校正边界用）
+        self._frames_written_file: int = 0          # 当前文件在写入坐标下的位置（seek/切换时同步）
+        self._gapless_failed = False                # 本次会话预热已失败，不再重试
+
         # 解码线程 / 环形缓冲
         self._ring: Optional[_RingBuffer] = None
         self._decode_thread: Optional[threading.Thread] = None
@@ -184,28 +304,54 @@ class Player:
         self._decode_wake = threading.Event()
         self._decode_done = False
         self.underruns = 0
+        self._dsp_process_errors = 0  # DSP 单级处理失败计数（跳过该级直通）
+        # 播放会话代数：stop()/load() 递增；跨界回调 spawn 时捕获，
+        # app 端校验失配则放弃簿记（防手动切曲与自动换曲双路径竞态）
+        self._playback_generation = 0
 
-        # 响度/电平匹配增益（线性，分析线程写、解码线程读；GIL 下原子）
+        # EQ 规格（AutoEq 频点/类型/前级增益；离线分析副本与热重载共用）
+        self._eq_center = None
+        self._eq_types = None
+        self._eq_preamp = 0.0
+
+        # 响度/电平匹配增益（线性，预处理 worker 写、解码线程读；GIL 下原子）
         self.loudness_gain_db = 0.0
         self._loudness_gain_linear = 1.0
         self._current_gain = 1.0
         self._loudness_generation = 0
-        self._loudness_task: Optional[threading.Thread] = None
-        self._loudness_cancel: Optional[threading.Event] = None
+        # 统一预处理管线：单 worker 串行测量。队列元素
+        self._pp_queue: deque = deque()
+        self._pp_cv = threading.Condition()
+        self._pp_worker_thread: Optional[threading.Thread] = None
+        self._pp_stop = False
+        self._pp_cancel_cur: Optional[threading.Event] = None  # 在测任务的取消事件
+        self._pp_cur_task: Optional[list] = None               # 在测任务（共享 list，可在测升级）
+        self._pp_cur_path: Optional[str] = None                # 在测任务路径
+        self._pp_cur_prio: int = -1                            # 在测任务优先级(-1=空闲)
 
     # ---------- 属性 ----------
-    # 这些属性仅读单值且只在回调/加载路径写入（GIL 下原子），不加锁。
     @property
     def position_sec(self) -> float:
-        return self._frames_played / self._samplerate if self._samplerate else 0.0
+        f = self._frames_played
+        b = self._pos_boundary
+        if b:
+            f = max(0, f - b)
+        return f / self._samplerate if self._samplerate else 0.0
 
     @property
     def listened_sec(self) -> float:
         """实际已听秒数：仅正常播放时递增，不含 seek 跳变（统计30秒判定用）"""
-        return self._frames_listened / self._samplerate if self._samplerate else 0.0
+        f = self._frames_listened
+        b = self._listened_boundary
+        if b:
+            f = max(0, f - b)
+        return f / self._samplerate if self._samplerate else 0.0
 
     @property
     def duration_sec(self) -> float:
+        if (self._boundary_write is not None and not self._boundary_fired
+                and self._prev_duration_sec > 0):
+            return self._prev_duration_sec
         return self._duration_frames / self._samplerate if self._samplerate else 0.0
 
     @property
@@ -213,9 +359,53 @@ class Player:
         return self._path
 
     # ---------- 加载/控制 ----------
-    def load(self, path: str, eq_bands=None, q_values=None, headers=None):
+    def _detect_target_rate(self):
+        """确定解码输出目标采样率：device 模式取设备混音率，否则 0（跟随源）"""
+        self._target_rate = 0
+        if not self._device_rate_mode:
+            return
+        if self._device_rate_override > 0:
+            self._target_rate = self._device_rate_override
+            return
+        if self._detected_rate:
+            self._target_rate = self._detected_rate
+            return
+        try:
+            dev = sd.query_devices(kind="output")
+            rate = int(dev.get("default_samplerate") or 0)
+            if rate > 0:
+                self._detected_rate = rate
+                self._target_rate = rate
+        except Exception:
+            pass  # 探测失败：回退跟随源采样率
+
+    def load(self, path: str, eq_bands=None, q_values=None, headers=None,
+             eq_spec: Optional[EqSpec] = None):
+        self._detect_target_rate()
+        reuse = (self.gapless_enabled and self._preloaded_path == path
+                 and self._file is not None
+                 and (self._target_rate == 0
+                      or self._file.samplerate == self._target_rate))
+        keep_file = None
+        if reuse:
+            keep_file = self._file
+            self._file = None  # 避免被随后的 stop() 关闭
         self.stop()
-        self._file = FFmpegAudioFile(path, headers=headers)
+        if keep_file is not None:
+            try:
+                keep_file.seek(0)  # 重启解码进程到曲头（预热已消费过一部分数据）
+                self._file = keep_file
+            except Exception:
+                try:
+                    keep_file.close()
+                except Exception:
+                    pass
+                keep_file = None
+        if self._file is None:
+            self._file = FFmpegAudioFile(
+                path, headers=headers,
+                target_samplerate=self._target_rate,
+                resampler=self._resampler_name)
         self._samplerate = self._file.samplerate
         self._channels = self._file.channels
         self._duration_frames = len(self._file)
@@ -225,21 +415,72 @@ class Player:
         self._headers = headers
         self._eq_bands = list(eq_bands) if eq_bands else [0.0] * 10
         self._eq_q = list(q_values) if q_values else None
+        self._eq_center = list(eq_spec.center_hz) if eq_spec and eq_spec.center_hz else None
+        self._eq_types = list(eq_spec.band_types) if eq_spec and eq_spec.band_types else None
+        self._eq_preamp = float(eq_spec.preamp_db) if eq_spec else 0.0
         self._eof_notified = False
         self.underruns = 0
         self.equalizer = Equalizer(fs=self._samplerate,
                                     bands_db=self._eq_bands,
                                     q_values=self._eq_q,
-                                    channels=self._channels)
+                                    channels=self._channels,
+                                    center_hz=self._eq_center,
+                                    band_types=self._eq_types,
+                                    preamp_db=self._eq_preamp)
         self.spectrum.fs = self._samplerate
-        self._ring = _RingBuffer(int(self._samplerate * self._RING_SECONDS),
-                                 self._channels)
+        # 复用同构环形缓冲：stop() 的淡出排水可能仍在消费旧对象，
+        # 盲目重建会让旧流的回调读到新曲数据（或触发形状错位）
+        want_cap = int(self._samplerate * self._RING_SECONDS)
+        if (self._ring is None or self._ring._cap != want_cap
+                or self._ring._buf.shape[1] != self._channels):
+            self._ring = _RingBuffer(want_cap, self._channels)
 
         # 初始化可选 DSP 模块
         self._init_dsp_modules()
 
-        # 后台启动响度/电平匹配分析（不阻塞播放）
+        # 响度补偿：入口内部 RG tag 优先（无收敛滞后），缺失时回退整曲分析
         self._start_loudness_analysis(path, headers=headers)
+
+    def _rg_mode_enabled(self) -> bool:
+        return bool(self.dsp_config
+                    and getattr(self.dsp_config.loudness, "source", "analysis") == "replaygain")
+
+    def _apply_replaygain_tag(self) -> bool:
+        """尝试读取当前文件的 ReplayGain tag 并直接设置补偿增益。
+
+        RG tag 的 0dB 基准（89dB SPL）≈ -18 LUFS；叠加 (target - reference)
+        偏置后与实时 LUFS 补偿共用同一目标响度口径。命中返回 True。
+        只设置目标增益、不覆写 _current_gain：当前块到目标增益之间由
+        _apply_loudness_gain 的块内线性斜坡自然过渡，避免采样级硬跳变。
+        钳制 ±24dB 比测量模式（+6/-12）宽：tag 值本身范围有限且无测量
+        误差叠加，极端 tag 允许全额修正。
+        """
+        tag = getattr(self._file, "replaygain_track_db", None)
+        if tag is None:
+            return False
+        if not self.loudness_enabled:
+            return False  # 响度补偿关闭时 RG 不生效（与 analysis 门控一致）
+        ref = -18.0
+        if self.dsp_config:
+            ref = float(getattr(self.dsp_config.loudness, "rg_reference_lufs", -18.0))
+        offset = self.loudness_target_lufs - ref
+        gain_db = float(np.clip(tag + offset, -24.0, 24.0))
+        self.loudness_gain_db = gain_db
+        self._loudness_gain_linear = float(10 ** (gain_db / 20.0))
+        return True
+
+    def _update_clip_knee(self):
+        """由配置的限幅器天花板推导软削波直通区与限幅基础阈值。
+
+        限幅器在音量之前、音量最高 1.5：链尾软削波的直通区必须完整覆盖
+        限幅器合法输出（threshold），否则"紧急兜底"会对正常响段持续染色。
+        限幅关闭时上游信号可能直达满幅，直通区保持同一几何意义不变。
+        """
+        db = -0.5
+        if self.dsp_config is not None:
+            db = float(getattr(self.dsp_config.limiter, "threshold_db", -0.5))
+        self._lim_base_threshold = float(10 ** (db / 20.0))
+        self._clip_knee = float(np.clip(self._lim_base_threshold, 0.5, 0.999))
 
     def _init_dsp_modules(self):
         """按配置初始化各可选 DSP 模块（模块缺失或关闭则置 None）"""
@@ -247,6 +488,7 @@ class Player:
         self.limiter = None
         self.exciter = None
         self.widener = None
+        self._update_clip_knee()
         cfg = self.dsp_config
         if cfg is None:
             return
@@ -286,7 +528,8 @@ class Player:
             except Exception:
                 self.widener = None
 
-    def apply_dsp_config(self, dsp_config, eq_bands=None, q_values=None):
+    def apply_dsp_config(self, dsp_config, eq_bands=None, q_values=None,
+                         eq_spec: Optional[EqSpec] = None):
         """热重载入口：替换 DSP 配置、重建模块、按新 chain 生效并重新分析电平"""
         self.dsp_config = dsp_config
         self.loudness_enabled = bool(dsp_config.loudness.enabled)
@@ -296,16 +539,240 @@ class Player:
         self.widener_enabled = bool(dsp_config.widener.enabled)
         self.loudness_target_lufs = dsp_config.loudness.target_lufs
         if eq_bands is not None and self.equalizer is not None:
-            self.equalizer.set_bands(eq_bands, q_values=q_values)
+            # 构建全新实例后单引用原子替换：解码线程读到的 self.equalizer
+            # 要么是旧实例要么是完整新实例，避免原地改 _sos/_zi 两字段时
+            # 与解码线程 process() 并发触发形状不匹配
+            new_eq = Equalizer(fs=self._samplerate,
+                               bands_db=list(eq_bands),
+                               q_values=q_values,
+                               channels=self._channels,
+                               center_hz=(list(eq_spec.center_hz)
+                                          if eq_spec and eq_spec.center_hz else None),
+                               band_types=(list(eq_spec.band_types)
+                                           if eq_spec and eq_spec.band_types else None),
+                               preamp_db=eq_spec.preamp_db if eq_spec else 0.0)
+            new_eq.enabled = self.equalizer.enabled  # 保持用户开关状态
+            self.equalizer = new_eq
             self._eq_bands = list(eq_bands)
             self._eq_q = list(q_values) if q_values else self._eq_q
+            if eq_spec is not None:
+                self._eq_center = list(eq_spec.center_hz) if eq_spec.center_hz else None
+                self._eq_types = list(eq_spec.band_types) if eq_spec.band_types else None
+                self._eq_preamp = float(eq_spec.preamp_db)
         self._init_dsp_modules()
-        # 电平匹配依赖效果链构成，重新分析当前曲目
+        # 电平匹配依赖效果链构成，重新分析当前曲目（入口内部 RG tag 优先）
         self._start_loudness_analysis(self._path, headers=self._headers)
 
     # ---------- 响度/电平匹配分析 ----------
+    def _fx_signature(self) -> str:
+        """效果链签名：影响湿响度(wet)测量结果的全部配置要素。
+
+        作为响度缓存 key 的一部分：链构成/各模块参数/EQ 规格/preamp/
+        重采样策略任一变化即换 key，避免热重载后命中旧链路测得的过期 wet。
+        target_lufs 与 loudness.enabled 不参与——它们在 _apply_loudness_result
+        按 当前配置 现算增益，不影响存盘的干/湿 LUFS 原始值。
+        """
+        d = self.dsp_config
+        parts = [",".join(d.chain) if d else ""]
+        if d:
+            parts.append(f"vbe={int(d.vbe.enabled)}:{d.vbe.gain_db}")
+            parts.append(f"exc={int(d.exciter.enabled)}:{d.exciter.freq_hz}:{d.exciter.mix}")
+            parts.append(f"wid={int(d.widener.enabled)}:"
+                         f"{d.widener.width}:{d.widener.hp_freq_hz}:{d.widener.room_mix}")
+            # limiter 参与 _make_offline_fx 离线链，参数变化影响 wet
+            parts.append(f"lim={int(d.limiter.enabled)}:{d.limiter.threshold_db}:"
+                         f"{d.limiter.release_ms}")
+        parts.append("eq={}:{}".format(
+            int(bool(self.equalizer and self.equalizer.enabled)),
+            repr([self._eq_center, self._eq_types, self._eq_bands,
+                  self._eq_q, self._eq_preamp])))
+        # rs 分量不含当前曲目采样率：auto 模式下测量按文件自身采样率进行，
+        # 缓存条目与"测量时正在播放哪首"无关。若混入 _samplerate，混合采样率
+        # 曲库中预处理（在旧曲播放期间入队）与播放（新曲已 load）的签名必然
+        # 错位，跨采样率换曲全部 miss 回退实测——响度延迟周期性出现
+        parts.append(f"rs={self._resampler_name}:{self._target_rate or 0}")
+        return "|".join(parts)
+
+    # ---------- 统一预处理管线 ----------
+
+    def _measurement_useful(self) -> bool:
+        """测量是否有意义：响度补偿开启，或关闭但有效果模块（电平匹配需要）"""
+        if not _HAS_LOUDNESS:
+            return False
+        return bool(self.loudness_enabled or self._any_fx_enabled())
+
+    def preprocess(self, path: str, headers=None) -> None:
+        """队列前瞻预处理入口（prio 0）：把曲目送入统一测量管线。
+
+        随响度均衡一同开关：loudness.enabled 关闭时整体不工作。
+        已缓存（内存/磁盘）的曲目入队后由 worker 命中直接跳过，重复入队
+        无副作用（worker 去重判定在测量前）。在线流不参与前瞻——分析需
+        完整下载一遍，带宽代价远超收益；会话内重复播放由内存层覆盖。
+        """
+        if not self.loudness_enabled or not _HAS_LOUDNESS:
+            return
+        if not path:
+            return
+        p = str(path)
+        if p.startswith("http://") or p.startswith("https://"):
+            return
+        self._pp_enqueue(p, headers, prio=0)
+
+    def preprocess_ahead(self, count: int = 1) -> None:
+        """经 next_provider 预测下一首并送入预处理（lookahead 深度 1）。
+
+        count 参数保留扩展位：当前 next_provider 每次只能给出一个候选，
+        深度 >1 的预测需要播放队列侧接口，暂不支持。
+        """
+        if self.next_provider is None:
+            return
+        try:
+            nxt = self.next_provider()
+        except Exception:
+            return
+        if not nxt:
+            return
+        path, headers = nxt
+        self.preprocess(path, headers=headers)
+
+    def _pp_enqueue(self, path: str, headers, prio: int, gen: int = 0) -> None:
+        """入队预处理任务（队列元素为可变 list：[path, headers, prio, gen, sig]）。
+
+        优先级语义：高优先级任务打断正在进行的【其他路径】低优先级测量；
+        同路径在测任务不取消而是原地升级优先级/代数（升级后完成即应用），
+        避免"预处理刚测一半用户切到该曲"时的取消重测浪费。
+        """
+        sig = self._fx_signature()
+        with self._pp_cv:
+            cur = self._pp_cur_task
+            if cur is not None and cur[0] == path:
+                # 同路径在测：升级而非重入队
+                if prio > cur[2]:
+                    cur[2] = prio
+                if gen:
+                    cur[3] = gen
+                return
+            for item in self._pp_queue:
+                if item[0] == path:
+                    if prio > item[2]:
+                        item[2] = prio
+                    if gen:
+                        item[3] = gen
+                    return
+            self._pp_queue.append([path, headers, prio, gen, sig])
+            if prio >= 1 and self._pp_cur_prio == 0 and self._pp_cancel_cur is not None:
+                self._pp_cancel_cur.set()  # 高优先级到达：打断低优先级测量
+            self._pp_cv.notify()
+        if self._pp_worker_thread is None or not self._pp_worker_thread.is_alive():
+            self._pp_worker_thread = threading.Thread(
+                target=self._pp_worker, daemon=True, name="loudness-pipeline")
+            self._pp_worker_thread.start()
+
+    def _pp_worker(self):
+        """预处理 worker：串行消费队列，每条路径走完整测量链路。
+
+        测量参数按文件实际采样率（probe_audio_info），而非当前播放参数——
+        前瞻曲目的采样率可能与当前曲不同，用错采样率会让 K-weighting 与
+        实际播放口径不符。device 模式下输出率统一，按目标率测量。
+        RG 模式下文件带 RG 标签的条目直接跳过：播放时读标签即可，测量
+        纯属浪费（标签缺失的条目照常测量，正是 analysis 回退路径所需）。
+        任务为共享 list：完成时重新读取 prio/gen（可能被在测升级）。
+        """
+        while not self._pp_stop:
+            with self._pp_cv:
+                while not self._pp_queue and not self._pp_stop:
+                    self._pp_cv.wait(timeout=1.0)
+                if self._pp_stop:
+                    return
+                if not self._pp_queue:
+                    continue
+                # 高优先级优先：队列中取首个 prio 1，否则取队首
+                idx = 0
+                for i, item in enumerate(self._pp_queue):
+                    if item[2] >= 1:
+                        idx = i
+                        break
+                task = self._pp_queue[idx]
+                del self._pp_queue[idx]
+                cancel = threading.Event()
+                self._pp_cancel_cur = cancel
+                self._pp_cur_task = task
+                self._pp_cur_path = task[0]
+                self._pp_cur_prio = task[2]
+
+            try:
+                path, headers, _, _, sig = task
+                # 缓存再查一次（入队后可能已被并行路径写入）
+                cached = self.loudness_cache.get(path, sig=sig) \
+                    if self.loudness_cache is not None else None
+                measured = None
+                if cached is None and self._measurement_useful():
+                    pinf = probe_audio_info(path, headers=headers)
+                    fs = self._target_rate or self._samplerate
+                    channels = self._channels
+                    if self._target_rate == 0:
+                        if pinf.get("samplerate"):
+                            fs = pinf["samplerate"]
+                        if pinf.get("channels"):
+                            channels = pinf["channels"]
+                    # RG 模式且文件带标签：测量无意义（播放走标签路径）
+                    if self._rg_mode_enabled() and pinf.get("rg_track") is not None:
+                        measured = "skip"
+                    else:
+                        dry, wet = self._measure_track(
+                            path, fs, channels, headers=headers, cancel_event=cancel)
+                        if math.isfinite(dry):
+                            if not math.isfinite(wet) and not self._any_fx_enabled():
+                                wet = dry
+                            if math.isfinite(wet):
+                                measured = (dry, wet)
+                elif cached is not None:
+                    measured = cached
+
+                if isinstance(measured, tuple) and self.loudness_cache is not None:
+                    self.loudness_cache.put(path, measured[0], measured[1], sig=sig)
+
+                if task[2] >= 1 and isinstance(measured, tuple):
+                    if task[3] == self._loudness_generation and self._path == path:
+                        self._apply_loudness_result(measured[0], measured[1])
+            except Exception:
+                pass
+            finally:
+                with self._pp_cv:
+                    self._pp_cancel_cur = None
+                    self._pp_cur_task = None
+                    self._pp_cur_path = None
+                    self._pp_cur_prio = -1
+
+    def _measure_track(self, path: str, fs: int, channels: int,
+                       headers=None, cancel_event=None) -> tuple:
+        """整曲干湿双路测量（预处理管线唯一测量入口）。
+
+        返回 (dry_lufs, wet_lufs)；失败/被取消返回 (-inf, -inf)。
+        """
+        analyzer = LoudnessAnalyzer(target_lufs=self.loudness_target_lufs)
+        fx_process = self._make_offline_fx() if self._any_fx_enabled() else None
+        return analyzer.measure_dual(
+            path, fs, channels, headers=headers,
+            cancel_event=cancel_event, fx_process=fx_process,
+            resampler=self._resampler_name)
+
+    def shutdown_pipeline(self):
+        """停止预处理 worker（应用退出时调用；幂等）"""
+        self._pp_stop = True
+        with self._pp_cv:
+            if self._pp_cancel_cur is not None:
+                self._pp_cancel_cur.set()
+            self._pp_cv.notify_all()
+
     def _start_loudness_analysis(self, path: str, headers=None):
-        """后台线程分析整曲响度；generation 防止旧结果覆盖新歌/新配置"""
+        """当前曲响度入口：缓存命中即应用，未命中入队高优先级测量。
+
+        RG 模式下 tag 优先：命中则直接定增益并使旧分析失效，不入队
+        （无收敛滞后；斜坡基准 _current_gain 不重置，新曲增益一步平滑过渡）。
+        generation 递增使在测/在队的旧高优先级任务失效，正在进行的测量
+        被取消（避免快速切歌时堆积测量任务与 ffmpeg 进程）。
+        """
         # 响度补偿关闭且无任何效果模块时，无需测量
         if not (self.loudness_enabled and _HAS_LOUDNESS):
             if not self._any_fx_enabled():
@@ -314,23 +781,27 @@ class Player:
                 return
             if not _HAS_LOUDNESS:
                 return
+        if (self._rg_mode_enabled() and self._file is not None
+                and self._apply_replaygain_tag()):
+            self._loudness_generation += 1  # 使在测/在队的旧高优先级任务失效
+            return
+        # 缓存命中（内存层 → 磁盘层）：增益即时生效，无需测量
+        if self.loudness_cache is not None:
+            cached = self.loudness_cache.get(path, sig=self._fx_signature())
+            if cached is not None and self._apply_loudness_result(*cached):
+                self._loudness_generation += 1
+                return
         self._loudness_gain_linear = 1.0
         self.loudness_gain_db = 0.0
         self._current_gain = 1.0
         self._loudness_generation += 1
-        # 取消仍在运行的旧分析，避免快速切歌时堆积分析线程与 ffmpeg 进程
-        if self._loudness_cancel is not None:
-            self._loudness_cancel.set()
-        cancel = threading.Event()
-        self._loudness_cancel = cancel
-        gen = self._loudness_generation
-        self._loudness_task = threading.Thread(
-            target=self._analyze_loudness,
-            args=(path, self._samplerate, self._channels, gen, cancel),
-            kwargs={"headers": headers},
-            daemon=True,
-        )
-        self._loudness_task.start()
+        # 统一预处理管线：高优先级入队（打断正在进行的低优先级测量）。
+        # 正在进行的旧高优先级测量随 generation 失效，结果不再应用；
+        # 其测量本身不强行取消——完成后的 dry/wet 仍是有效缓存内容
+        with self._pp_cv:
+            if self._pp_cancel_cur is not None and self._pp_cur_prio >= 1:
+                self._pp_cancel_cur.set()
+        self._pp_enqueue(path, headers, prio=1, gen=self._loudness_generation)
 
     def _any_fx_enabled(self) -> bool:
         """chain 中除 loudness 外是否有启用的效果模块（决定电平匹配分析必要性）"""
@@ -357,7 +828,10 @@ class Player:
                 mods.append(Equalizer(fs=self._samplerate,
                                       bands_db=list(self._eq_bands or [0.0] * 10),
                                       q_values=self._eq_q,
-                                      channels=self._channels))
+                                      channels=self._channels,
+                                      center_hz=self._eq_center,
+                                      band_types=self._eq_types,
+                                      preamp_db=self._eq_preamp))
             elif name == "vbe" and self.vbe and self.vbe.enabled:
                 mods.append(VirtualBassEnhancer(
                     fs=self._samplerate, channels=self._channels,
@@ -389,37 +863,28 @@ class Player:
 
         return fx_process
 
-    def _analyze_loudness(self, path: str, fs: int, channels: int, gen: int,
-                          cancel_event=None, headers=None):
-        """分析完成后仅在 generation 匹配时应用增益。
+    def _apply_loudness_result(self, dry_lufs: float, wet_lufs: float,
+                               max_boost: float = 6.0, max_cut: float = -12.0) -> bool:
+        """按当前配置把 (dry, wet) LUFS 结果换算成播放增益并应用。
 
-        - 响度补偿开启：gain = target - 湿响度（对效果链后的电平做补偿）
-        - 响度补偿关闭但有效果：gain = 干响度 - 湿响度（开关音效响度不变）
+        与 _analyze_loudness / 缓存命中共用；返回 False 表示结果不可用
+        （非有限值/模式不匹配），调用方保持增益 0dB。
         """
-        try:
-            analyzer = LoudnessAnalyzer(target_lufs=self.loudness_target_lufs)
-            fx_process = self._make_offline_fx() if self._any_fx_enabled() else None
-            dry_lufs, wet_lufs = analyzer.measure_dual(
-                path, fs, channels, headers=headers,
-                cancel_event=cancel_event, fx_process=fx_process)
-            if gen != self._loudness_generation:
-                return
-            neg_inf = float("-inf")
-            if self.loudness_enabled:
-                base = wet_lufs if wet_lufs != neg_inf else dry_lufs
-                if base != neg_inf:
-                    gain_db = float(np.clip(
-                        self.loudness_target_lufs - base,
-                        analyzer.max_cut, analyzer.max_boost))
-                    self.loudness_gain_db = gain_db
-                    self._loudness_gain_linear = float(10 ** (gain_db / 20.0))
-            elif fx_process is not None and dry_lufs != neg_inf and wet_lufs != neg_inf:
-                # 电平匹配：效果链导致的响度变化用增益抵消
-                gain_db = float(np.clip(dry_lufs - wet_lufs, -6.0, 6.0))
-                self.loudness_gain_db = gain_db
-                self._loudness_gain_linear = float(10 ** (gain_db / 20.0))
-        except Exception:
-            pass  # 分析失败保持 0dB，正常播放
+        neg_inf = float("-inf")
+        if self.loudness_enabled:
+            base = wet_lufs if wet_lufs != neg_inf else dry_lufs
+            if base == neg_inf:
+                return False
+            gain_db = float(np.clip(self.loudness_target_lufs - base,
+                                    max_cut, max_boost))
+        else:
+            # 电平匹配：效果链导致的响度变化用增益抵消
+            if dry_lufs == neg_inf or wet_lufs == neg_inf:
+                return False
+            gain_db = float(np.clip(dry_lufs - wet_lufs, -6.0, 6.0))
+        self.loudness_gain_db = gain_db
+        self._loudness_gain_linear = float(10 ** (gain_db / 20.0))
+        return True
 
     # ---------- 播放控制 ----------
     def play(self):
@@ -427,15 +892,27 @@ class Player:
             return
         if self._stream is not None and self.state == PlayState.PAUSED:
             self.state = PlayState.PLAYING
+            self._engine_state = PlayState.PLAYING
+            self._engine_fadeout = False
             self._decode_wake.set()
             return
         self._open_stream()
         self.state = PlayState.PLAYING
+        self._engine_state = PlayState.PLAYING
         self._decode_wake.set()
 
     def _open_stream(self):
-        if self._stream is not None:
-            self._stream.close()
+        # 认领旧流（可能是 stop() 留下的排水流）并在锁外关闭：
+        # close 会等回调退出，持锁执行会与回调内的 self._lock 死锁
+        with self._lock:
+            old_stream = self._stream
+            self._stream = None
+        if old_stream is not None:
+            try:
+                old_stream.stop()
+                old_stream.close()
+            except Exception:
+                pass
 
         # 重置播放会话状态
         with self._lock:
@@ -445,11 +922,27 @@ class Player:
             self._eof_notified = False
             self._seek_target = None
             self._current_gain = self._loudness_gain_linear
+            # 起播/切歌：门控归零后随首块数据淡入（fade_ms 内升到 1），
+            # 消除曲目边界的增益阶跃爆音
+            self._gate = 0.0
+            self._engine_fadeout = False
+            self._engine_draining = False
 
         def callback(outdata, frames, time_info, status):
-            if self.state != PlayState.PLAYING:
+            # 引擎状态机：用户暂停后先走完淡出斜坡再静默（对照调研 §2.9
+            # 增益斜坡防 click/pop——Poweramp v3 日志的 ramping 即同款要求）；
+            # stop 后的排空中存量（已被 fade_tail 淡出）也照常消费
+            engine = self._engine_state
+            if (engine != PlayState.PLAYING and not self._engine_fadeout
+                    and not self._engine_draining):
                 outdata[:] = 0
                 return
+            if self._engine_draining:
+                if self._ring is None or self._ring.available == 0:
+                    outdata[:] = 0
+                    return  # 存量排空，延迟关闭线程随时会关掉本流
+            boundary_event = False
+            prev_listened_sec = 0.0
             with self._lock:
                 if self._ring is not None:
                     data = self._ring.read(frames)
@@ -460,12 +953,15 @@ class Player:
                     pad = np.zeros((frames - n_read, self._channels),
                                    dtype=np.float32)
                     data = np.vstack([data, pad]) if n_read > 0 else pad
-                    # 真正的曲尾：解码已完成且缓冲排空
-                    if (self._decode_done and self._ring is not None
+                    # 真正的曲尾：解码已完成且缓冲排空（仅播放态判定——暂停/排水
+                    # 期间不得触发曲尾簿记，否则暂停压线会误报曲终）
+                    if (self.state == PlayState.PLAYING
+                            and self._decode_done and self._ring is not None
                             and self._ring.available == 0
                             and not self._eof_notified):
                         self._eof_notified = True
                         self.state = PlayState.STOPPED
+                        self._engine_state = PlayState.STOPPED
                         end_pending = True
                     else:
                         end_pending = False
@@ -473,17 +969,88 @@ class Player:
                             self.underruns += 1
                 else:
                     end_pending = False
-                self._frames_played += n_read
-                self._frames_listened += n_read
+                if not self._engine_draining:
+                    # 排水阶段的读数纯为听觉尾巴，不进播放/已听簿记——
+                    # 否则 load() 复位后残留排水会污染新曲的 position 零点
+                    self._frames_played += n_read
+                    self._frames_listened += n_read
+                # gapless 跨界检测：读到预热边界后切换段基准（误差 ≤1 个音频块）；
+                # 排空中禁用——手动切曲后旧缓冲里残存的下曲开头不得触发簿记
+                if (not self._engine_draining
+                        and not self._boundary_fired
+                        and self._boundary_write is not None
+                        and self._ring is not None
+                        and self._ring.total_read >= self._boundary_write):
+                    # 上一曲段内已听秒数：已听帧数减去上一边界锚点（原实现未减锚点，
+                    # 第二首起累计全部历史，30 秒统计门槛形同虚设）
+                    prev_listened_sec = (
+                        max(0, self._frames_listened - self._listened_boundary)
+                        / self._samplerate if self._samplerate else 0.0)
+                    self._boundary_fired = True
+                    self._pos_boundary = self._frames_played
+                    self._listened_boundary = self._frames_listened
+                    boundary_event = True
 
-            # 音量与最终削波保护（固定在链路末端，不属于可配置 chain）
-            out = data * self.volume
-            np.clip(out, -1.0, 1.0, out=out)
+            # ---- 音量斜坡 + 播放门控（逐帧推进，fade_ms 内收敛）----
+            sr = self._samplerate or 44100
+            step = 1.0 / max(1.0, sr * self._fade_ms / 1000.0)
+            gate = self._gate
+            vol = self._vol_applied
+            vol_target = self.volume
+            if self.state == PlayState.PAUSED:
+                gate_target = 0.0
+            elif self.state == PlayState.PLAYING:
+                gate_target = 1.0
+            else:
+                gate_target = gate  # STOPPED：不再推进，等曲尾/停止路径处理
+            # 块内斜坡近似：fade_ms 远大于一个回调块，逐帧 min/max 步进与
+            # 线性插值的偏差低于 float32 分辨率，向量化代替逐帧 Python 循环
+            dv = vol_target - vol
+            dg = gate_target - gate
+            nsteps = float(frames) * step
+            vol_end = vol + np.sign(dv) * min(abs(dv), nsteps) if dv else vol
+            gate_end = gate + np.sign(dg) * min(abs(dg), nsteps) if dg else gate
+            vol_ramp = np.linspace(vol, vol_end, frames, dtype=np.float32)
+            gate_ramp = np.linspace(gate, gate_end, frames, dtype=np.float32)
+            gains = vol_ramp * gate_ramp
+            self._gate = float(gate_end)
+            self._vol_applied = float(vol_end)
+            # 淡出完成的瞬间落定引擎暂停态（此后回调走首行静默快路径）
+            if self._engine_fadeout and gate_end <= 0.0:
+                self._engine_fadeout = False
+                self._engine_state = PlayState.PAUSED
+
+            out = data * gains[:, np.newaxis]
+            n_ch = out.shape[1] if out.ndim > 1 else 1
+            if self._mono_mix and n_ch >= 2:
+                mid = out.mean(axis=1, keepdims=True)
+                out = np.repeat(mid, n_ch, axis=1)
+            elif self._balance != 0.0 and n_ch >= 2:
+                ch_gains = np.ones(n_ch, dtype=np.float32)
+                ch_gains[0] = 1.0 - max(self._balance, 0.0)
+                ch_gains[1] = 1.0 + min(self._balance, 0.0)
+                out = out * ch_gains
+            # 末端紧急保护：音量 >1.0 或限幅关闭时信号可能越过满幅。
+            # knee 取自限幅器天花板——限幅器正常工作时其输出全部落在直通
+            # 区内，本级零参与；仅真正越限的信号进入渐近饱和段。替代
+            # np.clip 硬削：硬削的方波化谐波是最可闻的失真
+            _soft_clip_inplace(out, self._clip_knee)
             outdata[:] = out
 
             mono = out.mean(axis=1) if out.ndim > 1 else out
             self.spectrum.feed(mono.astype(np.float32))
 
+            if boundary_event:
+                if self.on_track_boundary:
+                    # 捕获播放代数：回调线程启动后用户手动切曲会使代数失配，
+                    # app 侧据此放弃簿记（防 playlist 双重前进）
+                    gen = self._playback_generation
+                    threading.Thread(
+                        target=self.on_track_boundary,
+                        args=(self._preloaded_path or self._path,
+                              self._prev_path, prev_listened_sec,
+                              self._prev_duration_sec, gen),
+                        daemon=True).start()
             if end_pending:
                 if self.on_track_end:
                     threading.Thread(target=self.on_track_end,
@@ -529,16 +1096,64 @@ class Player:
                     target = self._seek_target
                     self._seek_target = None
             if target is not None:
+                # 预热已提交未跨界：_file 已是下一曲，而 seek 坐标仍是旧曲段内
+                # 语义（UI/进度条/duration 均按旧曲展示）。任何 seek 直接作用
+                # 在新文件上都会播错曲目且簿记误触发——一律放弃无缝衔接，
+                # 重开上一曲恢复段内语义（_gapless_failed 使本曲不再预热）
+                abandon = False
+                with self._lock:
+                    abandon = (self._boundary_write is not None
+                               and not self._boundary_fired
+                               and self._prev_total_frames > 0)
+                if abandon:
+                    try:
+                        old_file = FFmpegAudioFile(
+                            self._prev_path, headers=self._headers,
+                            target_samplerate=self._target_rate,
+                            resampler=self._resampler_name)
+                        new_file = self._file
+                        self._file = old_file
+                        try:
+                            new_file.close()
+                        except Exception:
+                            pass
+                        self._boundary_write = None
+                        self._preloaded_path = None
+                        self._gapless_failed = True
+                        self._file.seek(target)
+                        with self._lock:
+                            # 回到上一曲段内：播放帧坐标必须叠加段基准（否则
+                            # fp < pb 后 position 被钳在 0），写入坐标同步到 seek 点
+                            self._frames_played = self._pos_boundary + target
+                            self._frames_written_file = target
+                            if self._ring is not None:
+                                self._ring.clear()
+                            self._decode_done = False
+                            self._eof_notified = False
+                            self._gate = 0.0  # 跳变点淡入（同主 seek 分支）
+                        self._reset_fx_states()
+                        self._start_loudness_analysis(self._prev_path,
+                                                      headers=self._headers)
+                    except Exception:
+                        pass
+                    continue
                 try:
                     self._file.seek(target)
                 except Exception:
                     continue
                 with self._lock:
-                    self._frames_played = target
+                    # 走到这里必然是已跨界（或无预热）的段内 seek：
+                    # 未跨界+预热在身的 seek 已全部被上方 abandon 分支接管
+                    base = self._pos_boundary if self._boundary_fired else 0
+                    self._frames_played = base + target
+                    self._frames_written_file = target  # 写入坐标同步到 seek 点
                     if self._ring is not None:
                         self._ring.clear()
                     self._decode_done = False
                     self._eof_notified = False
+                    # seek 跳变点淡入：门控归零后随新数据斜坡恢复，
+                    # 消除波形不连续处的爆音（暂停态下本就为 0，无副作用）
+                    self._gate = 0.0
                 self._reset_fx_states()
                 continue
 
@@ -563,6 +1178,11 @@ class Player:
                     self._decode_done = True
                 continue
             if data.shape[0] == 0:
+                # 曲尾：gapless 开启时尝试预热下一首并续写（成功则无缝衔接）
+                if (self.gapless_enabled and not self._gapless_failed
+                        and self.next_provider is not None
+                        and self._try_preload_next(session)):
+                    continue
                 with self._lock:
                     self._decode_done = True
                 self._decode_wake.wait(timeout=0.05)
@@ -574,28 +1194,147 @@ class Player:
             with self._lock:
                 if self._ring is not None:
                     self._ring.write(data)
+                # 当前文件写入坐标跟踪（gapless 提交时换算"上一曲实际帧数"用；
+                # 环形缓冲 total_written 跨曲累计且 seek 后清零，不能直接复用）
+                self._frames_written_file += data.shape[0]
+
+    def _try_preload_next(self, session: int) -> bool:
+        """曲尾预热下一首：解码线程内执行。
+
+        probe/启动 ffmpeg 子进程会阻塞本线程约 100~300ms（网络盘/挂起可更久），
+        此时环形缓冲仍有约 1s 余量，音频回调不受影响。阻塞点之后、提交之前
+        复查解码会话与会话代数：stop()/load()（手动切曲）会使本次预热作废，
+        防止"僵尸提交"污染新会话。成功：切换数据源续写环形缓冲，播放跨界时
+        触发 on_track_boundary；失败：置 _gapless_failed 走原曲尾路径。
+        """
+        try:
+            nxt = self.next_provider()
+        except Exception:
+            nxt = None
+        if not nxt:
+            self._gapless_failed = True
+            return False
+        path, headers = nxt
+        if not path:
+            self._gapless_failed = True
+            return False
+        try:
+            new_file = FFmpegAudioFile(path, headers=headers,
+                                       target_samplerate=self._target_rate,
+                                       resampler=self._resampler_name)
+        except Exception:
+            self._gapless_failed = True
+            return False
+        if (new_file.samplerate != self._samplerate
+                or new_file.channels != self._channels):
+            try:
+                new_file.close()
+            except Exception:
+                pass
+            self._gapless_failed = True
+            return False
+        # 阻塞点结束：复查会话有效性（stop() 递增会话号使本线程过期）
+        if session != self._decode_session or not self._decode_running:
+            try:
+                new_file.close()
+            except Exception:
+                pass
+            return False
+        # 预热期间收到 pending seek：放弃无缝衔接，让 seek 作用于当前曲目
+        with self._lock:
+            pending_seek = self._seek_target is not None
+        if pending_seek:
+            try:
+                new_file.close()
+            except Exception:
+                pass
+            self._gapless_failed = True
+            return False
+        old_file = self._file
+        old_path = self._path
+        committed = False
+        with self._lock:
+            # 提交原子化 + 锁内终检：身份字段与边界序号一次性发布。
+            # 920 行的锁外检查与真正提交之间存在窗口，stop()/load() 可在
+            # 期间开启新会话并复位状态；旧实现此时仍无条件发布过期
+            # boundary_write（新 ring 坐标失配，可能数分钟后误触发跨界簿记），
+            # 且 load() 复用分支会因此拿到孤儿 ffmpeg 子进程。
+            if session == self._decode_session and self._decode_running:
+                # 上一曲实际解码帧数必须用"当前文件写入坐标"（解码循环逐块
+                # 累加）。ring.total_written 跨曲累计，第二首起该值虚增，
+                # 边界锚定会随之失真
+                self._file = new_file
+                self._path = path
+                self._headers = headers
+                self._prev_path = old_path
+                self._prev_total_frames = self._frames_written_file
+                self._frames_written_file = 0  # 新文件从头开始写
+                self._prev_duration_sec = (self._prev_total_frames / self._samplerate
+                                           if self._samplerate else 0.0)
+                self._duration_frames = len(new_file)
+                self._preloaded_path = path
+                # 边界序号 = 新曲第一个 PCM 帧在环形缓冲累计写入坐标中的位置；
+                # 复位跨界标志：连续无缝换曲时下一次跨界必须重新检测，
+                # 否则第二首起簿记与 position 段基准全部失效（时间越走越大）
+                self._boundary_write = self._ring.total_written if self._ring else 0
+                self._boundary_fired = False
+                committed = True
+        if not committed:
+            # 已被新会话取代：关闭新文件防止子进程泄漏，旧文件的关闭
+            # 交给触发 stop() 的路径处理（此处再动 self._file 会踩新会话）
+            try:
+                new_file.close()
+            except Exception:
+                pass
+            return False
+        self._reset_fx_states()
+        # 新曲响度/电平匹配分析（入口内部 RG tag 优先，无 tag 回退整曲测量）
+        self._start_loudness_analysis(path, headers=headers)
+        if old_file is not None:
+            try:
+                old_file.close()
+            except Exception:
+                pass
+        return True
 
     def _process_chain(self, data: np.ndarray) -> np.ndarray:
-        """按 dsp.chain 顺序执行启用的 DSP 模块"""
+        """按 dsp.chain 顺序执行启用的 DSP 模块。
+
+        逐模块隔离异常：某一级处理失败（如热重载竞态下状态短暂不一致）时
+        跳过该级直通，绝不让异常逃出解码线程导致播放永久静音。
+        """
         chain = self.dsp_config.chain if self.dsp_config else []
         for name in chain:
-            if name == "eq":
-                if self.equalizer and self.equalizer.enabled:
-                    data = self.equalizer.process(data)
-            elif name == "vbe":
-                if self.vbe and self.vbe.enabled:
-                    data = self.vbe.process(data)
-            elif name == "exciter":
-                if self.exciter and self.exciter.enabled:
-                    data = self.exciter.process(data)
-            elif name == "widener":
-                if self.widener and self.widener.enabled:
-                    data = self.widener.process(data)
-            elif name == "loudness":
-                data = self._apply_loudness_gain(data)
-            elif name == "limiter":
-                if self.limiter and self.limiter.enabled:
-                    data = self.limiter.process(data)
+            try:
+                if name == "eq":
+                    if self.equalizer and self.equalizer.enabled:
+                        data = self.equalizer.process(data)
+                elif name == "vbe":
+                    if self.vbe and self.vbe.enabled:
+                        data = self.vbe.process(data)
+                elif name == "exciter":
+                    if self.exciter and self.exciter.enabled:
+                        data = self.exciter.process(data)
+                elif name == "widener":
+                    if self.widener and self.widener.enabled:
+                        data = self.widener.process(data)
+                elif name == "loudness":
+                    data = self._apply_loudness_gain(data)
+                elif name == "limiter":
+                    if self.limiter and self.limiter.enabled:
+                        # 音量感知限幅：限幅器在音量之前，音量 >1.0 时若仍按
+                        # 固定天花板放行，回调末端只能靠软削波收拾残局。
+                        # 把用户音量折算进阈值（threshold/vol），音量推多大
+                        # 限幅器就压多低，链尾饱和级保持零参与。音量变动有
+                        # 环形缓冲深度的滞后（≤1s），期间旧缓冲内容由链尾
+                        # 软削波兜底——其直通区已对齐限幅天花板，兜底安全。
+                        vol = max(0.05, float(self.volume))
+                        self.limiter.set_threshold(self._lim_base_threshold / vol)
+                        data = self.limiter.process(data)
+            except Exception:
+                # 单级失败：跳过该级（保留原始数据），计数供诊断
+                self._dsp_process_errors += 1
+                continue
         return data
 
     def _apply_loudness_gain(self, data: np.ndarray) -> np.ndarray:
@@ -629,11 +1368,17 @@ class Player:
 
     def pause(self):
         if self.state == PlayState.PLAYING:
+            # 用户侧立即置暂停（UI/统计同步），引擎侧进入淡出流程：
+            # 回调把门控在 fade_ms 内斜坡到 0 后才落 PAUSED 静默，
+            # 期间环形缓冲存量照常消费——暂停在听觉上即时且平滑
             self.state = PlayState.PAUSED
+            self._engine_fadeout = True
 
     def resume(self):
         if self.state == PlayState.PAUSED:
             self.state = PlayState.PLAYING
+            self._engine_state = PlayState.PLAYING
+            self._engine_fadeout = False
             self._decode_wake.set()
 
     def toggle_pause(self):
@@ -644,19 +1389,51 @@ class Player:
 
     def stop(self):
         self.state = PlayState.STOPPED
-        # 先停解码线程，再关闭文件（避免线程读到已关闭的管道）
+        # 先停解码线程，再关闭文件（避免线程读到已关闭的管道）。
+        # 递增会话号 + 播放代数：预热阻塞中的线程醒来即失效，
+        # 已 spawn 的边界回调线程也会因代数失配被 app 侧放弃。
         self._decode_running = False
+        self._decode_session += 1
+        self._playback_generation += 1
         self._decode_wake.set()
         if self._decode_thread is not None:
             self._decode_thread.join(timeout=2.0)
             self._decode_thread = None
+        self._engine_fadeout = False
         if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                pass
-            self._stream = None
+            with self._lock:
+                draining = (self._ring is not None
+                            and self._ring.available > 0)
+                if draining:
+                    fade_frames = int(self._samplerate * self._fade_ms / 1000.0)
+                    self._ring.fade_out_truncate(fade_frames)
+                    self._engine_draining = True
+                    stream = self._stream
+                    drain_timeout = (self._ring.available / max(self._samplerate, 1)
+                                     + 0.3)
+
+                    def _close_later(s=stream, timeout=drain_timeout):
+                        time.sleep(min(timeout, 2.0))
+                        with self._lock:
+                            if self._stream is not s:
+                                return  # 已被 _open_stream 认领关闭
+                            self._stream = None
+                        try:
+                            s.stop()
+                            s.close()
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_close_later, daemon=True).start()
+                else:
+                    stream = self._stream
+                    self._stream = None
+            if not draining:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
         if self._file is not None:
             try:
                 self._file.close()
@@ -667,12 +1444,20 @@ class Player:
         self._frames_played = 0
         self._frames_listened = 0
         self._seek_target = None
-        with self._lock:
-            if self._ring is not None:
-                self._ring.clear()
-        # 取消仍在后台运行的响度分析（切歌/退出时不残留 ffmpeg 子进程）
-        if self._loudness_cancel is not None:
-            self._loudness_cancel.set()
+        # gapless 预热状态复位（load 的复用分支已在 stop 前暂存预热文件）
+        self._preloaded_path = None
+        self._boundary_write = None
+        self._boundary_fired = False
+        self._pos_boundary = 0
+        self._listened_boundary = 0
+        self._prev_path = ""
+        self._prev_duration_sec = 0.0
+        self._prev_total_frames = 0
+        self._frames_written_file = 0
+        self._gapless_failed = False
+        with self._pp_cv:
+            if self._pp_cancel_cur is not None and self._pp_cur_prio >= 1:
+                self._pp_cancel_cur.set()
 
     def seek(self, seconds: float):
         if self._file is None:
@@ -691,6 +1476,61 @@ class Player:
 
     def volume_relative(self, delta: float):
         self.set_volume(self.volume + delta)
+
+    def set_balance(self, balance: float):
+        """声道平衡 -1.0(全左)~+1.0(全右)，0 居中；回调末端应用"""
+        self._balance = float(np.clip(balance, -1.0, 1.0))
+
+    def set_mono(self, mono: bool):
+        """单声道混音开关（优先于 balance 生效）"""
+        self._mono_mix = bool(mono)
+
+    def set_output_config(self, output_config):
+        """热重载输出配置（device 模式与重采样器变化在下次 load 生效）。
+
+        自动探测的混音率同时清缓存重探：热重载后可感知设备插拔导致的
+        混音率变化（否则 _detected_rate 会一直沿用旧值直到重启）。
+        """
+        self.output_config = output_config
+        self._resampler_name = getattr(output_config, "resampler", "swr") or "swr"
+        self._device_rate_override = int(getattr(output_config, "device_rate", 0) or 0)
+        self._device_rate_mode = (getattr(output_config, "samplerate_mode", "auto")
+                                  == "device")
+        self._detected_rate = 0  # 强制重新探测（感知设备插拔）
+        self._detect_target_rate()
+
+    def chain_info(self) -> dict:
+        """当前音频链路保真度信息（供 UI 链路状态行 / 诊断）"""
+        chain = self.dsp_config.chain if self.dsp_config else []
+        active = []
+        if "eq" in chain and self.equalizer and self.equalizer.enabled:
+            active.append("EQ")
+        if "vbe" in chain and self.vbe and self.vbe.enabled:
+            active.append("VBE")
+        if "exciter" in chain and self.exciter and self.exciter.enabled:
+            active.append("激励")
+        if "widener" in chain and self.widener and self.widener.enabled:
+            active.append("声场")
+        if "loudness" in chain and self.loudness_enabled:
+            active.append("响度")
+        if "limiter" in chain and self.limiter and self.limiter.enabled:
+            active.append("限幅")
+        src_rate = getattr(self._file, "source_samplerate", 0) or self._samplerate
+        resampled = bool(src_rate and self._samplerate and src_rate != self._samplerate)
+        return {
+            "source_rate": src_rate,
+            "out_rate": self._samplerate,
+            "channels": self._channels,
+            "resampled": resampled,
+            "resampler": self._resampler_name if resampled else "",
+            "modules": active,
+            "eq_preamp_db": self._eq_preamp if self.equalizer and self.equalizer.enabled else None,
+            "gain_db": self.loudness_gain_db,
+            "balance": self._balance,
+            "mono": self._mono_mix,
+            "gapless_ready": self.gapless_enabled and self._preloaded_path is not None,
+            "underruns": self.underruns,
+        }
 
     # ---------- DSP 控制接口 ----------
     def set_eq_bands(self, bands_db, q_values=None):

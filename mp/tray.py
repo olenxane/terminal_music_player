@@ -69,8 +69,10 @@ PLAYBACK_COMMANDS = {
     ID_VOL_DOWN: "vol_down",
 }
 
+# 与 renderer/lyric_wallpaper 动效注册表对齐：新增动效须同步此列表
 EFFECTS = ["cover_fade", "list_scroll", "stack_flip", "beat_pulse",
-           "vinyl_spectrum", "aurora_wave", "starfield", "kinetic_type"]
+           "vinyl_spectrum", "aurora_wave", "starfield", "kinetic_type",
+           "video_wallpaper"]
 OPACITIES = [0.25, 0.5, 0.75, 1.0]
 
 CREATE_NO_WINDOW = 0x08000000

@@ -10,6 +10,8 @@ try:
 except ImportError:
     yaml = None
 
+from .autoeq import parse_parametric_eq_file
+
 
 DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "config.yaml")
 
@@ -108,6 +110,11 @@ class EqualizerConfig:
     q_values: list  # 每个频段的 Q 值
     preset: str = "custom"
     band_count: int = 10  # 10 段或 30 段（1/3 倍频程）
+    preamp_db: float = 0.0  # EQ 前级增益 ±24dB，给大增益频段留动态余量
+    autoeq_file: str = ""  # AutoEq 预设文件
+    autoeq_bands: list = field(default_factory=list)  # AutoEq 解析产物
+    autoeq_preamp_db: float = 0.0  # AutoEq 预设自带的 Preamp
+    warnings: list = field(default_factory=list)
 
 
 @dataclass
@@ -149,12 +156,19 @@ class PlaybackConfig:
     ui_fps: int = 20
     ui_width: int = 0             # 最大宽度，0 为不限制、跟随终端宽度
     marquee: MarqueeConfig = field(default_factory=MarqueeConfig)
+    gapless: bool = False          # 曲尾预启动下一首解码，无缝衔接
+    balance: float = 0.0           # 声道平衡 -1.0(全左)~+1.0(全右)，0 居中
+    mono: bool = False             # 单声道混音
+    show_chain_info: bool = False  # 在界面显示音频链路保真度信息行
 
 
 @dataclass
 class LoudnessConfig:
     enabled: bool = False
     target_lufs: float = -16.0
+    source: str = "analysis"       # analysis=整曲实时测量(原行为) / replaygain=优先读文件 RG tag，缺失回退测量
+    rg_reference_lufs: float = -18.0  # ReplayGain tag 的参考响度（RG 标准 89dB ≈ -18 LUFS）
+    cache: bool = True             # 磁盘缓存
 
 
 @dataclass
@@ -194,12 +208,26 @@ DSP_CHAIN_MODULES = set(DEFAULT_DSP_CHAIN)
 
 
 @dataclass
+class OutputConfig:
+    """输出链路配置（Windows 共享模式，与系统其他音频播放共存）。
+
+    device 模式的意义：源采样率(如 44.1k)与混音率(如 48k)不一致时，
+    系统混音器会做一次质量未知的 SRC；device 模式改为在解码侧用高质量
+    重采样器(soxr)一步到位，混音器直通不再二次重采样。
+    """
+    samplerate_mode: str = "auto"  # auto=输出流跟随源采样率(原行为) / device=解码侧重采样到设备混音率
+    resampler: str = "swr"         # 重采样器: soxr(高质量) / swr(ffmpeg 默认)；soxr 不可用时自动回退
+    device_rate: int = 0           # 设备混音率，0=自动探测默认输出设备；>0=手动指定
+
+
+@dataclass
 class DspConfig:
     loudness: LoudnessConfig = field(default_factory=LoudnessConfig)
     vbe: VbeConfig = field(default_factory=VbeConfig)
     limiter: LimiterConfig = field(default_factory=LimiterConfig)
     exciter: ExciterConfig = field(default_factory=ExciterConfig)
     widener: WidenerConfig = field(default_factory=WidenerConfig)
+    output: OutputConfig = field(default_factory=OutputConfig)
     chain: list = field(default_factory=lambda: list(DEFAULT_DSP_CHAIN))
     chain_invalid: list = field(default_factory=list)  # chain 中被丢弃的非法项，供上层告警
 
@@ -356,12 +384,33 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
     raw = load_raw_config(path)
 
     eq_raw = raw.get("equalizer", {}) or {}
+    eq_warnings: list = []
+    autoeq_bands: list = []
+    autoeq_preamp = 0.0
+    # AutoEq 预设导入：解析成功时覆盖手动均衡参数（bands/q/preamp 由预设接管）。
+    autoeq_path = str(eq_raw.get("autoeq_file", "") or "").strip()
+    if autoeq_path:
+        autoeq_path = os.path.expanduser(autoeq_path)
+        if not os.path.isabs(autoeq_path):
+            autoeq_path = os.path.join(os.path.dirname(os.path.abspath(path)),
+                                       autoeq_path)
+        parsed = parse_parametric_eq_file(autoeq_path)
+        if parsed is None:
+            eq_warnings.append(f"AutoEq 预设解析失败（文件不存在或无有效滤波段）: {autoeq_path}")
+        else:
+            autoeq_preamp, autoeq_bands, parse_warns = parsed
+            eq_warnings.extend(parse_warns)
     equalizer = EqualizerConfig(
         enabled=bool(eq_raw.get("enabled", True)),
         bands_db=_resolve_eq_bands(eq_raw),
         q_values=_resolve_eq_q_values(eq_raw),
         preset=eq_raw.get("preset", "custom"),
         band_count=int(eq_raw.get("band_count", 10) or 10),
+        preamp_db=float(min(max(eq_raw.get("preamp_db", 0.0), -24.0), 24.0)),
+        autoeq_file=autoeq_path,
+        autoeq_bands=autoeq_bands,
+        autoeq_preamp_db=autoeq_preamp,
+        warnings=eq_warnings,
     )
 
     lyr_raw = raw.get("lyrics", {}) or {}
@@ -402,6 +451,10 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
             step_interval=max(0.05, float(mq_raw.get("step_interval", 0.3))),
             gap_cols=max(0, int(mq_raw.get("gap_cols", 4))),
         ),
+        gapless=bool(pb_raw.get("gapless", False)),
+        balance=float(min(max(pb_raw.get("balance", 0.0), -1.0), 1.0)),
+        mono=bool(pb_raw.get("mono", False)),
+        show_chain_info=bool(pb_raw.get("show_chain_info", False)),
     )
 
     dsp_raw = raw.get("dsp", {}) or {}
@@ -424,10 +477,16 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
 
     exc_mix = float(exc_raw.get("mix", 0.15))
     wid_width = float(wid_raw.get("width", 1.3))
+    out_raw = raw.get("output", {}) or {}
+    out_mode = str(out_raw.get("samplerate_mode", "auto") or "auto").strip().lower()
+    out_resampler = str(out_raw.get("resampler", "swr") or "swr").strip().lower()
     dsp = DspConfig(
         loudness=LoudnessConfig(
             enabled=bool(loud_raw.get("enabled", False)),
             target_lufs=float(loud_raw.get("target_lufs", -16.0)),
+            source=str(loud_raw.get("source", "analysis") or "analysis").strip().lower(),
+            rg_reference_lufs=float(loud_raw.get("rg_reference_lufs", -18.0)),
+            cache=bool(loud_raw.get("cache", True)),
         ),
         vbe=VbeConfig(
             enabled=bool(vbe_raw.get("enabled", False)),
@@ -448,6 +507,11 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
             width=float(min(max(wid_width, 1.0), 2.0)),
             hp_freq_hz=float(min(max(wid_raw.get("hp_freq_hz", 250.0), 80.0), 500.0)),
             room_mix=float(min(max(wid_raw.get("room_mix", 0.0), 0.0), 1.0)),
+        ),
+        output=OutputConfig(
+            samplerate_mode=out_mode if out_mode in ("auto", "device") else "auto",
+            resampler=out_resampler if out_resampler in ("soxr", "swr") else "swr",
+            device_rate=max(0, int(out_raw.get("device_rate", 0) or 0)),
         ),
         chain=chain or list(DEFAULT_DSP_CHAIN),
         chain_invalid=chain_invalid,

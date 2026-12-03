@@ -69,6 +69,84 @@ def _get_ffmpeg_bin() -> str:
     return _FFMPEG_BIN
 
 
+_ARESAMPLE_SOXR_OK: Optional[bool] = None
+
+
+def aresample_soxr_available() -> bool:
+    """探测 ffmpeg 是否真正编译了 libsoxr """
+    global _ARESAMPLE_SOXR_OK
+    if _ARESAMPLE_SOXR_OK is None:
+        try:
+            r = subprocess.run(
+                [_get_ffmpeg_bin(), "-hide_banner", "-v", "error",
+                 "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                 "-t", "0.05",
+                 "-af", "aresample=resampler=soxr",
+                 "-f", "null", "-"],
+                capture_output=True, timeout=15,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            _ARESAMPLE_SOXR_OK = r.returncode == 0
+        except Exception:
+            _ARESAMPLE_SOXR_OK = False
+    return _ARESAMPLE_SOXR_OK
+
+
+def _parse_rg_gain(value) -> Optional[float]:
+    """解析 ReplayGain tag 值（如 '-7.20 dB'）为 dB 数，缺失/非法返回 None"""
+    if value is None:
+        return None
+    m = re.search(r"[-+]?\d+(?:\.\d+)?", str(value))
+    if not m:
+        return None
+    try:
+        return float(m.group(0))
+    except ValueError:
+        return None
+
+
+def probe_audio_info(path: str, headers: Optional[dict] = None) -> dict:
+    """轻量探测音频文件信息（仅 ffprobe，不启动解码进程）。
+
+    返回 {"samplerate", "channels", "duration", "rg_track", "rg_album"}，
+    任一字段获取失败为 0/None。ffprobe 不可用时全部为空——调用方需容忍"""
+    info = {"samplerate": 0, "channels": 0, "duration": 0.0,
+            "rg_track": None, "rg_album": None}
+    if not ffprobe_available():
+        return info
+    cmd = [
+        _FFPROBE_BIN, "-v", "quiet",
+        *_build_header_args(headers),
+        "-print_format", "json",
+        "-show_streams", "-show_format", path,
+    ]
+    try:
+        r = subprocess.run(
+            cmd, capture_output=True, encoding="utf-8", errors="replace",
+            timeout=10, creationflags=_CREATE_NO_WINDOW,
+        )
+        data = json.loads(r.stdout)
+        streams = data.get("streams", [])
+        audio_stream = next(
+            (s for s in streams if s.get("codec_type") == "audio"),
+            streams[0] if streams else {},
+        )
+        info["samplerate"] = int(audio_stream.get("sample_rate", 0))
+        info["channels"] = int(audio_stream.get("channels", 0))
+        info["duration"] = float(
+            data.get("format", {}).get("duration", 0.0) or 0.0)
+        tags = {}
+        for source in (data.get("format", {}).get("tags", {}) or {},
+                       audio_stream.get("tags", {}) or {}):
+            for k, v in source.items():
+                tags.setdefault(str(k).lower(), v)
+        info["rg_track"] = _parse_rg_gain(tags.get("replaygain_track_gain"))
+        info["rg_album"] = _parse_rg_gain(tags.get("replaygain_album_gain"))
+    except Exception:
+        pass
+    return info
+
+
 class FFmpegAudioFile:
     """通过 ffmpeg 子进程流式解码音频，模拟 soundfile.SoundFile 接口。
 
@@ -77,9 +155,17 @@ class FFmpegAudioFile:
 
     headers: 可选 HTTP 请求头 dict（如 B站直链的 Referer/UA），
     以 ffmpeg -headers 输入选项传入（对本地路径无影响）。
+
+    target_samplerate: 输出采样率（如设备混音率）。与源采样率不同时在解码侧
+    一步完成重采样，配合共享模式混音器直通，避免系统二次 SRC。
+    resampler: "soxr"（高质量）/"swr"（ffmpeg 默认）；soxr 不可用时自动回退 swr。
+
+    samplerate 属性为解码输出采样率（时间/进度换算基准），
+    source_samplerate 为源文件原始采样率（供 UI 展示）。
     """
 
-    def __init__(self, path: str, headers: Optional[dict] = None):
+    def __init__(self, path: str, headers: Optional[dict] = None,
+                 target_samplerate: int = 0, resampler: str = "swr"):
         if not ffmpeg_available():
             raise RuntimeError(
                 "未找到 ffmpeg。请安装 ffmpeg，或运行 pip install imageio-ffmpeg"
@@ -88,14 +174,28 @@ class FFmpegAudioFile:
         self._proc: Optional[subprocess.Popen] = None
         self._start_offset_sec = 0.0
         self._header_args = _build_header_args(headers)
+        self._af_args: list = []
 
+        self.source_samplerate: int = 0
         self.samplerate: int = 0
         self.channels: int = 0
         self._duration_sec: float = 0.0
+        # ReplayGain tag（dB；缺失为 None），供响度补偿直读
+        self.replaygain_track_db: Optional[float] = None
+        self.replaygain_album_db: Optional[float] = None
 
         self._probe(path)
         if self.samplerate == 0 or self.channels == 0:
             raise RuntimeError(f"无法解析音频参数: {path}")
+        self.source_samplerate = self.samplerate
+
+        # 输出采样率策略：目标率与源率不同 → 解码侧重采样
+        target = int(target_samplerate) if target_samplerate else 0
+        if target > 0 and target != self.samplerate:
+            if resampler == "soxr" and aresample_soxr_available():
+                self._af_args = ["-af", "aresample=resampler=soxr"]
+            # soxr 不可用（或选 swr）：不挂滤波器，-ar 走 ffmpeg 默认 swr
+            self.samplerate = target
         self._start_pipe(0.0)
 
     # ---- 元数据探测 ----
@@ -129,6 +229,16 @@ class FFmpegAudioFile:
             self._duration_sec = float(
                 info.get("format", {}).get("duration", 0.0) or 0.0
             )
+            # ReplayGain tag：优先 format 级，其次音频流级（mp3/id3 TXXX、
+            # flac/mp3 Vorbis comment）；键名统一小写匹配（部分 tagging 工具
+            # 写小写键）。album gain 当前保留解析结果供扩展，播放链路暂用 track。
+            tags = {}
+            for source in (info.get("format", {}).get("tags", {}) or {},
+                           audio_stream.get("tags", {}) or {}):
+                for k, v in source.items():
+                    tags.setdefault(str(k).lower(), v)
+            self.replaygain_track_db = _parse_rg_gain(tags.get("replaygain_track_gain"))
+            self.replaygain_album_db = _parse_rg_gain(tags.get("replaygain_album_gain"))
         except Exception:
             pass
 
@@ -171,6 +281,7 @@ class FFmpegAudioFile:
             "-f", "f32le", "-acodec", "pcm_f32le",
             "-ac", str(self.channels),
             "-ar", str(self.samplerate),
+            *self._af_args,
             "-vn", "-",
         ]
         self._proc = subprocess.Popen(
