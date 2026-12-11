@@ -34,9 +34,13 @@ _TYPE_MAP = {
     "HSC": "highshelf",
     "HP": "highpass",
     "LP": "lowpass",
+    "NO": "notch",
+    "BP": "bandpass",
+    "BPQ": "bandpass",
+    "AP": "allpass",
 }
 # 引擎暂不支持的类型：静默跳过
-_SKIP_TYPES = {"NO", "BP", "BPQ", "AP"}
+_SKIP_TYPES = set()
 
 _RE_PREAMP = re.compile(r"Preamp\s*:\s*(-?\d+(?:\.\d+)?)", re.IGNORECASE)
 # Filter N: ON <TYPE> [Fc|Fs] <freq> Hz [Gain <g> dB] [Q <q>]
@@ -98,8 +102,8 @@ def parse_parametric_eq_text(text: str):
             continue
         if q <= 0:
             q = 0.707
-        # 高通/低通固定 0dB 增益
-        if btype in ("highpass", "lowpass"):
+        # 高通/低通/陷波/带通/全通固定 0dB 增益
+        if btype in ("highpass", "lowpass", "notch", "bandpass", "allpass"):
             gain = 0.0
         bands.append(AutoEqBand(freq=freq, gain_db=gain, q=q, type=btype))
     return preamp, bands, warnings

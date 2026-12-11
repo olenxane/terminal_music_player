@@ -12,6 +12,8 @@ DSP 链顺序由 dsp.chain 配置决定（每级可独立关闭），默认：
 可选增强（均由配置开关控制，默认关闭不影响原行为）：
 - output.samplerate_mode=device：解码侧重采样到设备混音率（soxr），
   Windows 共享模式混音器直通，避免系统二次 SRC，且不影响其他应用播放；
+- output.exclusive：WASAPI 独占（绕过系统混音器，期间其他应用无法发声），
+  打开失败自动回退共享模式并记录原因；output.device 按名称子串选设备；
 - playback.gapless：曲尾预启动下一首解码并无缝衔接（预热的边界帧号通过
   环形缓冲的累计读写序号跟踪，跨界瞬间触发 on_track_boundary 回调）。
 """
@@ -36,8 +38,65 @@ except ImportError:
 from .equalizer import Equalizer
 from .spectrum import SpectrumAnalyzer
 from .ffmpeg_decoder import FFmpegAudioFile, ffmpeg_available, probe_audio_info
+from .logging_utils import log_warning
+from . import notice
 
 from collections import deque
+
+
+def probe_exclusive(device_name: str = "") -> tuple[bool, str]:
+    """静音打开一次 WASAPI 独占流，返回 (是否成功, 说明)；供配置工具"测试独占"。
+
+    不出声、不依赖播放器实例：按名称子串在 WASAPI 下选设备（空=WASAPI 默认设备），
+    依次尝试 48k/44.1k 等常见采样率，立即关闭。
+    """
+    if sd is None:
+        return False, "缺少 sounddevice"
+    try:
+        apis = sd.query_hostapis()
+        devs = sd.query_devices()
+    except Exception as e:
+        return False, f"枚举音频设备失败: {e}"
+    api = next((a for a in apis if "WASAPI" in a["name"]), None)
+    if api is None:
+        return False, "系统没有 WASAPI（仅 Windows 支持独占）"
+    name = (device_name or "").strip().lower()
+    if name:
+        idx = next((i for i in api["devices"]
+                    if devs[i]["max_output_channels"] > 0
+                    and name in devs[i]["name"].lower()), None)
+        if idx is None:
+            return False, f"未找到名称包含「{device_name}」的 WASAPI 输出设备"
+    else:
+        idx = int(api.get("default_output_device", -1))
+        if idx < 0:
+            return False, "没有可用的 WASAPI 默认输出设备"
+    dev_name = devs[idx]["name"]
+    last_err = ""
+    for rate in (int(devs[idx]["default_samplerate"] or 0), 48000, 44100,
+                 96000, 88200, 192000):
+        if rate <= 0:
+            continue
+        stream = None
+        try:
+            stream = sd.OutputStream(
+                device=idx, samplerate=rate, channels=2, dtype="float32",
+                callback=lambda outdata, f, t, s: outdata.fill(0),
+                extra_settings=sd.WasapiSettings(exclusive=True))
+            stream.start()
+            return True, f"独占可用：{dev_name}，{rate} Hz"
+        except Exception as e:
+            last_err = str(e)
+        finally:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+    hint = "；请在 Windows 声音设置 → 该设备属性 → 高级，勾选“允许应用程序独占控制该设备”"
+    if "-9997" in last_err or "nvalid sample rate" in last_err:
+        return False, f"{dev_name} 不接受独占{hint}"
+    return False, f"{dev_name} 独占失败: {last_err[:80]}（设备可能被其他程序独占）"
 
 
 @dataclass
@@ -77,6 +136,18 @@ try:
     _HAS_WIDENER = True
 except ImportError:
     _HAS_WIDENER = False
+
+try:
+    from .crossfeed import Crossfeed
+    _HAS_CROSSFEED = True
+except ImportError:
+    _HAS_CROSSFEED = False
+
+try:
+    from .adaptive_loudness import AdaptiveLoudness
+    _HAS_ADAPTIVE_LOUDNESS = True
+except ImportError:
+    _HAS_ADAPTIVE_LOUDNESS = False
 
 
 class PlayState(Enum):
@@ -230,6 +301,10 @@ class Player:
         self.limiter_enabled = bool(dsp_config and dsp_config.limiter.enabled)
         self.exciter_enabled = bool(dsp_config and dsp_config.exciter.enabled)
         self.widener_enabled = bool(dsp_config and dsp_config.widener.enabled)
+        self.crossfeed_enabled = bool(dsp_config and getattr(dsp_config, "crossfeed", None) and dsp_config.crossfeed.enabled)
+        self.adaptive_loudness_enabled = bool(
+            dsp_config and getattr(dsp_config, "adaptive_loudness", None) and dsp_config.adaptive_loudness.enabled
+        )
         self.loudness_target_lufs = -16.0
         if dsp_config:
             self.loudness_target_lufs = dsp_config.loudness.target_lufs
@@ -246,6 +321,12 @@ class Player:
                                   == "device")
         self._target_rate = 0          # >0 时解码侧重采样到该率（device 模式）
         self._detected_rate = 0        # 探测到的设备混音率（0=未知）
+        # 实际生效的输出模式（打开流后写入）：shared / exclusive；
+        # 独占失败回退共享时 _exclusive_error 记录原因供 UI 显示
+        self._output_mode = "shared"
+        self._output_device_name = ""
+        self._exclusive_error = ""
+        self._device_missing = ""      # 最近一次解析时配置了名称却没匹配到的设备名
         # 声道控制（回调末端应用，不参与 DSP 链测量）
         self.set_balance(balance)
         self._mono_mix = bool(mono)
@@ -262,6 +343,8 @@ class Player:
         self.limiter = None
         self.exciter = None
         self.widener = None
+        self.crossfeed = None
+        self.adaptive_loudness = None
         self._file: Optional[FFmpegAudioFile] = None
         self._stream: Optional["sd_type.OutputStream"] = None
         self._lock = threading.Lock()
@@ -359,29 +442,116 @@ class Player:
         return self._path
 
     # ---------- 加载/控制 ----------
-    def _detect_target_rate(self):
-        """确定解码输出目标采样率：device 模式取设备混音率，否则 0（跟随源）"""
+    def _exclusive_wanted(self) -> bool:
+        return bool(getattr(self.output_config, "exclusive", False))
+
+    def _resolve_output_device(self, exclusive: bool) -> Optional[int]:
+        """按配置解析输出设备索引；None=使用 PortAudio 默认设备。
+
+        独占只能走 WASAPI：未指定名称时取 WASAPI 的默认输出设备；
+        共享模式指定名称时优先在默认 hostapi 下匹配（MME 名称会被截断，
+        故用不区分大小写的子串匹配）。
+        """
+        name = (getattr(self.output_config, "device", "") or "").strip().lower()
+        if not name and not exclusive:
+            return None
+        try:
+            apis = sd.query_hostapis()
+            devs = sd.query_devices()
+            default_api = int(sd.query_devices(kind="output")["hostapi"])
+        except Exception:
+            return None
+        wasapi = next((i for i, a in enumerate(apis) if "WASAPI" in a["name"]), None)
+        if exclusive:
+            if wasapi is None:
+                return None
+            order = [wasapi]
+        else:
+            order = [default_api] + [i for i in range(len(apis)) if i != default_api]
+        for api in order:
+            if not name:
+                idx = int(apis[api].get("default_output_device", -1))
+                return idx if idx >= 0 else None
+            for idx in apis[api]["devices"]:
+                d = devs[idx]
+                if d["max_output_channels"] > 0 and name in d["name"].lower():
+                    return int(idx)
+        if name:
+            self._device_missing = name
+        return None
+
+    def _exclusive_settings(self):
+        return sd.WasapiSettings(exclusive=True)
+
+    def _detect_target_rate(self, source_rate: int = 0):
+        """确定解码输出目标采样率。
+
+        - 共享 auto 模式：返回 0（跟随源采样率）
+        - 共享 device 模式：返回设备混音率（避免系统混音器二次 SRC）
+        - WASAPI 独占模式：优先直接跟随 source_rate（源码直通，零 SRC）；
+          若设备不支持源采样率，则按同族整数倍优先回退（44.1k 族 vs 48k 族）。
+        """
         self._target_rate = 0
-        if not self._device_rate_mode:
+        exclusive = self._exclusive_wanted()
+        if not self._device_rate_mode and not exclusive:
             return
         if self._device_rate_override > 0:
             self._target_rate = self._device_rate_override
             return
-        if self._detected_rate:
+        if not exclusive and self._detected_rate:
             self._target_rate = self._detected_rate
             return
         try:
-            dev = sd.query_devices(kind="output")
-            rate = int(dev.get("default_samplerate") or 0)
-            if rate > 0:
-                self._detected_rate = rate
-                self._target_rate = rate
+            dev_idx = self._resolve_output_device(exclusive)
+            dev = (sd.query_devices(dev_idx) if dev_idx is not None
+                   else sd.query_devices(kind="output"))
+            default_rate = int(dev.get("default_samplerate") or 0)
+            if exclusive and dev_idx is not None:
+                # 独占优先尝试跟随源采样率；失败再按同族整数倍回退
+                cands = []
+                if source_rate > 0:
+                    cands.append(source_rate)
+                    if source_rate % 44100 == 0:
+                        family = [44100, 88200, 176400, 48000, 96000, 192000]
+                    elif source_rate % 48000 == 0:
+                        family = [48000, 96000, 192000, 44100, 88200, 176400]
+                    else:
+                        family = [default_rate, 48000, 44100, 96000, 88200, 192000, 176400]
+                    for r in family:
+                        if r > 0 and r not in cands:
+                            cands.append(r)
+                else:
+                    for r in (default_rate, 48000, 44100, 96000, 88200, 192000, 176400):
+                        if r > 0 and r not in cands:
+                            cands.append(r)
+                for cand in cands:
+                    try:
+                        sd.check_output_settings(
+                            device=dev_idx, channels=2, dtype="float32",
+                            samplerate=cand, extra_settings=self._exclusive_settings())
+                        # 命中源采样率则保持 target_rate=0（直通零重采样）
+                        self._target_rate = 0 if (source_rate > 0 and cand == source_rate) else cand
+                        return
+                    except Exception:
+                        continue
+            if default_rate > 0:
+                self._detected_rate = default_rate
+                self._target_rate = default_rate
         except Exception:
             pass  # 探测失败：回退跟随源采样率
 
     def load(self, path: str, eq_bands=None, q_values=None, headers=None,
              eq_spec: Optional[EqSpec] = None):
-        self._detect_target_rate()
+        source_rate = 0
+        if self._exclusive_wanted() and self._device_rate_override <= 0:
+            try:
+                from .ffmpeg_decoder import probe_audio_info
+                info = probe_audio_info(path, headers=headers)
+                if info:
+                    source_rate = int(info.get("samplerate", 0) or 0)
+            except Exception:
+                source_rate = 0
+        self._detect_target_rate(source_rate=source_rate)
         reuse = (self.gapless_enabled and self._preloaded_path == path
                  and self._file is not None
                  and (self._target_rate == 0
@@ -488,6 +658,8 @@ class Player:
         self.limiter = None
         self.exciter = None
         self.widener = None
+        self.crossfeed = None
+        self.adaptive_loudness = None
         self._update_clip_knee()
         cfg = self.dsp_config
         if cfg is None:
@@ -527,6 +699,29 @@ class Player:
                 )
             except Exception:
                 self.widener = None
+        if self.crossfeed_enabled and _HAS_CROSSFEED:
+            try:
+                cf_cfg = cfg.crossfeed
+                self.crossfeed = Crossfeed(
+                    fs=self._samplerate, channels=self._channels,
+                    fcut_hz=cf_cfg.fcut_hz,
+                    feed_db=cf_cfg.feed_db,
+                    itd_ms=cf_cfg.itd_ms,
+                )
+            except Exception:
+                self.crossfeed = None
+        if self.adaptive_loudness_enabled and _HAS_ADAPTIVE_LOUDNESS:
+            try:
+                al_cfg = cfg.adaptive_loudness
+                self.adaptive_loudness = AdaptiveLoudness(
+                    fs=self._samplerate, channels=self._channels,
+                    ref_volume=al_cfg.ref_volume,
+                    max_bass_db=al_cfg.max_bass_db,
+                    max_treble_db=al_cfg.max_treble_db,
+                )
+                self.adaptive_loudness.set_volume(self.volume)
+            except Exception:
+                self.adaptive_loudness = None
 
     def apply_dsp_config(self, dsp_config, eq_bands=None, q_values=None,
                          eq_spec: Optional[EqSpec] = None):
@@ -537,6 +732,10 @@ class Player:
         self.limiter_enabled = bool(dsp_config.limiter.enabled)
         self.exciter_enabled = bool(dsp_config.exciter.enabled)
         self.widener_enabled = bool(dsp_config.widener.enabled)
+        self.crossfeed_enabled = bool(getattr(dsp_config, "crossfeed", None) and dsp_config.crossfeed.enabled)
+        self.adaptive_loudness_enabled = bool(
+            getattr(dsp_config, "adaptive_loudness", None) and dsp_config.adaptive_loudness.enabled
+        )
         self.loudness_target_lufs = dsp_config.loudness.target_lufs
         if eq_bands is not None and self.equalizer is not None:
             # 构建全新实例后单引用原子替换：解码线程读到的 self.equalizer
@@ -1045,6 +1244,10 @@ class Player:
                     # 捕获播放代数：回调线程启动后用户手动切曲会使代数失配，
                     # app 侧据此放弃簿记（防 playlist 双重前进）
                     gen = self._playback_generation
+                    # 诊断日志：切歌失同步排查（确认根因后移除）
+                    log_warning(f"[diag] 边界事件spawn gen={gen} "
+                                f"preloaded={self._preloaded_path!r} "
+                                f"prev={self._prev_path!r}")
                     threading.Thread(
                         target=self.on_track_boundary,
                         args=(self._preloaded_path or self._path,
@@ -1052,6 +1255,9 @@ class Player:
                               self._prev_duration_sec, gen),
                         daemon=True).start()
             if end_pending:
+                # 诊断日志：切歌失同步排查（确认根因后移除）
+                log_warning(f"[diag] EOF触发 gen={self._playback_generation} "
+                            f"path={self._path!r} preloaded={self._preloaded_path!r}")
                 if self.on_track_end:
                     threading.Thread(target=self.on_track_end,
                                      daemon=True).start()
@@ -1059,15 +1265,73 @@ class Player:
             if status is not None and getattr(status, "output_underflow", False):
                 self.underruns += 1
 
-        self._stream = sd.OutputStream(
+        self._stream = self._create_stream(callback)
+        self._start_decode_thread()
+
+    def _create_stream(self, callback):
+        """打开输出流并启动：优先按配置走 WASAPI 独占，失败回退共享模式。
+
+        独占失败的常见原因：设备被其他程序独占、系统关闭了"允许应用程序独占
+        控制该设备"、设备不接受该采样率/声道数。回退不静默：原因写入日志与
+        _exclusive_error，chain_info 会带出，UI 可见。
+        """
+        self._exclusive_error = ""
+        self._device_missing = ""
+        if self._exclusive_wanted():
+            dev = self._resolve_output_device(True)
+            if dev is None:
+                self._exclusive_error = (
+                    f"未找到 WASAPI 设备「{self._device_missing}」"
+                    if self._device_missing else "未找到 WASAPI 输出设备")
+            else:
+                stream = None
+                try:
+                    stream = sd.OutputStream(
+                        device=dev,
+                        samplerate=self._samplerate,
+                        channels=self._channels,
+                        blocksize=self.block_size,
+                        dtype="float32",
+                        callback=callback,
+                        extra_settings=self._exclusive_settings(),
+                    )
+                    stream.start()
+                    self._output_mode = "exclusive"
+                    self._output_device_name = sd.query_devices(dev)["name"]
+                    return stream
+                except Exception as e:
+                    self._exclusive_error = str(e)[:80]
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+            log_warning(f"WASAPI 独占打开失败，回退共享模式: {self._exclusive_error}")
+            notice.warn(f"⚠ WASAPI 独占失败，已回退共享模式: {self._exclusive_error}")
+
+        self._device_missing = ""
+        dev = self._resolve_output_device(False)
+        if self._device_missing:
+            msg = f"输出设备「{self._device_missing}」未找到，已使用系统默认设备"
+            log_warning(msg)
+            if not self._exclusive_error:  # 独占失败的提示已在显示，不覆盖
+                notice.warn(f"⚠ {msg}")
+        stream = sd.OutputStream(
+            device=dev,
             samplerate=self._samplerate,
             channels=self._channels,
             blocksize=self.block_size,
             dtype="float32",
             callback=callback,
         )
-        self._stream.start()
-        self._start_decode_thread()
+        stream.start()
+        self._output_mode = "shared"
+        try:
+            self._output_device_name = sd.query_devices(
+                dev if dev is not None else sd.default.device[1])["name"]
+        except Exception:
+            self._output_device_name = ""
+        return stream
 
     def _start_decode_thread(self):
         if self._decode_thread is not None and self._decode_thread.is_alive():
@@ -1298,44 +1562,49 @@ class Player:
         return True
 
     def _process_chain(self, data: np.ndarray) -> np.ndarray:
-        """按 dsp.chain 顺序执行启用的 DSP 模块。
+        """按 dsp.chain 顺序执行启用的 DSP 模块（全程 float64，链尾统一转回 float32）。
 
         逐模块隔离异常：某一级处理失败（如热重载竞态下状态短暂不一致）时
         跳过该级直通，绝不让异常逃出解码线程导致播放永久静音。
         """
         chain = self.dsp_config.chain if self.dsp_config else []
+        if not chain:
+            return data
+        in_dtype = data.dtype
+        work = data.astype(np.float64, copy=False)
         for name in chain:
             try:
                 if name == "eq":
                     if self.equalizer and self.equalizer.enabled:
-                        data = self.equalizer.process(data)
+                        work = self.equalizer.process(work)
                 elif name == "vbe":
                     if self.vbe and self.vbe.enabled:
-                        data = self.vbe.process(data)
+                        work = self.vbe.process(work)
                 elif name == "exciter":
                     if self.exciter and self.exciter.enabled:
-                        data = self.exciter.process(data)
+                        work = self.exciter.process(work)
                 elif name == "widener":
                     if self.widener and self.widener.enabled:
-                        data = self.widener.process(data)
+                        work = self.widener.process(work)
+                elif name == "crossfeed":
+                    if self.crossfeed and self.crossfeed.enabled:
+                        work = self.crossfeed.process(work)
+                elif name == "adaptive_loudness":
+                    if self.adaptive_loudness and self.adaptive_loudness.enabled:
+                        self.adaptive_loudness.set_volume(self.volume)
+                        work = self.adaptive_loudness.process(work)
                 elif name == "loudness":
-                    data = self._apply_loudness_gain(data)
+                    work = self._apply_loudness_gain(work)
                 elif name == "limiter":
                     if self.limiter and self.limiter.enabled:
-                        # 音量感知限幅：限幅器在音量之前，音量 >1.0 时若仍按
-                        # 固定天花板放行，回调末端只能靠软削波收拾残局。
-                        # 把用户音量折算进阈值（threshold/vol），音量推多大
-                        # 限幅器就压多低，链尾饱和级保持零参与。音量变动有
-                        # 环形缓冲深度的滞后（≤1s），期间旧缓冲内容由链尾
-                        # 软削波兜底——其直通区已对齐限幅天花板，兜底安全。
                         vol = max(0.05, float(self.volume))
                         self.limiter.set_threshold(self._lim_base_threshold / vol)
-                        data = self.limiter.process(data)
+                        work = self.limiter.process(work)
             except Exception:
                 # 单级失败：跳过该级（保留原始数据），计数供诊断
                 self._dsp_process_errors += 1
                 continue
-        return data
+        return work.astype(in_dtype, copy=False)
 
     def _apply_loudness_gain(self, data: np.ndarray) -> np.ndarray:
         """响度/电平匹配增益，块内线性斜坡过渡，避免音量跳变爆音"""
@@ -1362,6 +1631,10 @@ class Player:
             self.exciter.reset()
         if self.widener:
             self.widener.reset()
+        if self.crossfeed:
+            self.crossfeed.reset()
+        if self.adaptive_loudness:
+            self.adaptive_loudness.reset()
         if self.limiter:
             self.limiter.reset()
         self._current_gain = self._loudness_gain_linear
@@ -1388,6 +1661,11 @@ class Player:
             self.resume()
 
     def stop(self):
+        # 诊断日志：切歌失同步排查——谁在无切歌时递增播放代数（确认根因后移除）
+        import traceback as _tb
+        _stk = "".join(_tb.format_stack(limit=6)[:-1])
+        log_warning(f"[diag] stop()调用 gen={self._playback_generation} "
+                    f"path={self._path!r}\n{_stk.strip()}")
         self.state = PlayState.STOPPED
         # 先停解码线程，再关闭文件（避免线程读到已关闭的管道）。
         # 递增会话号 + 播放代数：预热阻塞中的线程醒来即失效，
@@ -1528,6 +1806,9 @@ class Player:
             "gain_db": self.loudness_gain_db,
             "balance": self._balance,
             "mono": self._mono_mix,
+            "output_mode": self._output_mode,
+            "output_device": self._output_device_name,
+            "exclusive_error": self._exclusive_error,
             "gapless_ready": self.gapless_enabled and self._preloaded_path is not None,
             "underruns": self.underruns,
         }

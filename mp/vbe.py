@@ -91,8 +91,20 @@ class VirtualBassEnhancer:
         if not _HAS_SCIPY:
             return data
 
-        out = data.copy()
+        in_dtype = data.dtype
+        out = data.astype(np.float64, copy=True)
+        n_frames = out.shape[0]
+        if n_frames == 0:
+            return data
         n_ch = min(out.shape[1] if out.ndim > 1 else 1, self.channels)
+
+        target_gain = float(self.gain)
+        cur_gain = getattr(self, "_cur_gain", target_gain)
+        if abs(target_gain - cur_gain) > 1e-6:
+            gain_curve = np.linspace(cur_gain, target_gain, n_frames, dtype=np.float64)
+        else:
+            gain_curve = target_gain
+        self._cur_gain = target_gain
 
         for ch in range(n_ch):
             x = out[:, ch] if out.ndim > 1 else out
@@ -128,13 +140,13 @@ class VirtualBassEnhancer:
             # ---- 混合：先对原信号挖槽（cut），再加调制后的谐波（boost）----
             damped, self._zi_dip[ch] = lfilter(self._b_dip, self._a_dip, x,
                                                zi=self._zi_dip[ch])
-            harmonics = (harm_odd + 0.6 * harm_even) * (self.gain * mod_gain)
+            harmonics = (harm_odd + 0.6 * harm_even) * (gain_curve * mod_gain)
             if out.ndim > 1:
                 out[:, ch] = damped + harmonics
             else:
                 out = damped + harmonics
 
-        return out
+        return out.astype(in_dtype, copy=False)
 
     def reset(self):
         """清空所有滤波器状态（Seek 时调用）"""

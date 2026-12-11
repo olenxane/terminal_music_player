@@ -122,7 +122,9 @@ class StereoWidener:
         self.channels = channels
         self.enabled = True
         self.width = float(min(max(width, 1.0), 2.0))
+        self._cur_width = self.width
         self.room_mix = float(min(max(room_mix, 0.0), 1.0))
+        self._cur_room_mix = self.room_mix
         self._hp_freq_hz = float(min(max(hp_freq_hz, 80.0), 500.0))
 
         self._side_zi = None
@@ -160,29 +162,48 @@ class StereoWidener:
             return data
         if data.ndim < 2 or data.shape[1] != 2 or not _HAS_SCIPY:
             return data  # 单声道/多声道不处理
-        if self.width <= 1.001 and self.room_mix <= 0.0:
+        target_w = float(min(max(self.width, 1.0), 2.0))
+        target_r = float(min(max(self.room_mix, 0.0), 1.0))
+        if target_w <= 1.001 and self._cur_width <= 1.001 and target_r <= 0.0 and self._cur_room_mix <= 0.0:
             return data
 
-        out = data.copy()
+        in_dtype = data.dtype
+        out = data.astype(np.float64, copy=True)
+        n = out.shape[0]
+        if n == 0:
+            return data
+
+        if abs(target_w - self._cur_width) > 1e-6:
+            w_curve = np.linspace(self._cur_width, target_w, n, dtype=np.float64)
+        else:
+            w_curve = target_w
+        self._cur_width = target_w
+
+        if abs(target_r - self._cur_room_mix) > 1e-6:
+            r_curve = np.linspace(self._cur_room_mix, target_r, n, dtype=np.float64)
+        else:
+            r_curve = target_r
+        self._cur_room_mix = target_r
+
         mid = (out[:, 0] + out[:, 1]) * 0.5
         side = (out[:, 0] - out[:, 1]) * 0.5
 
         # 侧通道高通：低频保持居中
-        if self.width > 1.001:
+        if target_w > 1.001 or (isinstance(w_curve, np.ndarray)):
             side, self._side_zi = lfilter(self._b_side, self._a_side, side,
                                           zi=self._side_zi)
-            side = side * self.width
+            side = side * w_curve
             out[:, 0] = mid + side
             out[:, 1] = mid - side
 
         # 可选房间混响：干信号全保留，湿信号按 room_mix 叠加
-        if self.room_mix > 0.0 and self._reverb is not None:
+        if (target_r > 0.0 or isinstance(r_curve, np.ndarray)) and self._reverb is not None:
             wet_l = self._reverb[0].process(np.ascontiguousarray(out[:, 0]))
             wet_r = self._reverb[1].process(np.ascontiguousarray(out[:, 1]))
-            out[:, 0] += wet_l * self.room_mix
-            out[:, 1] += wet_r * self.room_mix
+            out[:, 0] += wet_l * r_curve
+            out[:, 1] += wet_r * r_curve
 
-        return out
+        return out.astype(in_dtype, copy=False)
 
     def reset(self):
         """清空所有状态（seek 时调用）"""
@@ -191,3 +212,5 @@ class StereoWidener:
         if self._reverb is not None:
             for ch in self._reverb:
                 ch.reset()
+        self._cur_width = float(min(max(self.width, 1.0), 2.0))
+        self._cur_room_mix = float(min(max(self.room_mix, 0.0), 1.0))

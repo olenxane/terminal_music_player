@@ -201,8 +201,26 @@ class WidenerConfig:
     room_mix: float = 0.0     # 房间混响湿量 0~1，默认关闭
 
 
+@dataclass
+class CrossfeedConfig:
+    """耳机交叉馈送：BS2B 互补网络 + ITD 微延迟，缓解耳机头中效应"""
+    enabled: bool = False
+    fcut_hz: float = 700.0
+    feed_db: float = 4.5
+    itd_ms: float = 0.25
+
+
+@dataclass
+class AdaptiveLoudnessConfig:
+    """ISO 226 等响度动态补偿：小音量自动补低高频，大音量自动归零"""
+    enabled: bool = False
+    ref_volume: float = 0.85
+    max_bass_db: float = 7.5
+    max_treble_db: float = 3.0
+
+
 # DSP 链默认顺序：整形类在前，电平管理类在后
-DEFAULT_DSP_CHAIN = ["eq", "vbe", "exciter", "widener", "loudness", "limiter"]
+DEFAULT_DSP_CHAIN = ["eq", "vbe", "exciter", "widener", "crossfeed", "adaptive_loudness", "loudness", "limiter"]
 # 合法模块名集合（chain 校验用）
 DSP_CHAIN_MODULES = set(DEFAULT_DSP_CHAIN)
 
@@ -218,6 +236,8 @@ class OutputConfig:
     samplerate_mode: str = "auto"  # auto=输出流跟随源采样率(原行为) / device=解码侧重采样到设备混音率
     resampler: str = "swr"         # 重采样器: soxr(高质量) / swr(ffmpeg 默认)；soxr 不可用时自动回退
     device_rate: int = 0           # 设备混音率，0=自动探测默认输出设备；>0=手动指定
+    device: str = ""               # 输出设备名称子串（不区分大小写），空=系统默认设备
+    exclusive: bool = False        # WASAPI 独占模式：绕过系统混音器，期间其他应用无法发声
 
 
 @dataclass
@@ -227,6 +247,8 @@ class DspConfig:
     limiter: LimiterConfig = field(default_factory=LimiterConfig)
     exciter: ExciterConfig = field(default_factory=ExciterConfig)
     widener: WidenerConfig = field(default_factory=WidenerConfig)
+    crossfeed: CrossfeedConfig = field(default_factory=CrossfeedConfig)
+    adaptive_loudness: AdaptiveLoudnessConfig = field(default_factory=AdaptiveLoudnessConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
     chain: list = field(default_factory=lambda: list(DEFAULT_DSP_CHAIN))
     chain_invalid: list = field(default_factory=list)  # chain 中被丢弃的非法项，供上层告警
@@ -463,6 +485,8 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
     lim_raw = dsp_raw.get("limiter", {}) or {}
     exc_raw = dsp_raw.get("exciter", {}) or {}
     wid_raw = dsp_raw.get("widener", {}) or {}
+    cf_raw = dsp_raw.get("crossfeed", {}) or {}
+    al_raw = dsp_raw.get("adaptive_loudness", {}) or {}
 
     # chain：有序模块列表；非法/重复项丢弃并记录，空缺用默认顺序
     chain = []
@@ -508,10 +532,24 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
             hp_freq_hz=float(min(max(wid_raw.get("hp_freq_hz", 250.0), 80.0), 500.0)),
             room_mix=float(min(max(wid_raw.get("room_mix", 0.0), 0.0), 1.0)),
         ),
+        crossfeed=CrossfeedConfig(
+            enabled=bool(cf_raw.get("enabled", False)),
+            fcut_hz=float(min(max(cf_raw.get("fcut_hz", 700.0), 300.0), 2000.0)),
+            feed_db=float(min(max(cf_raw.get("feed_db", 4.5), 1.0), 15.0)),
+            itd_ms=float(min(max(cf_raw.get("itd_ms", 0.25), 0.0), 1.0)),
+        ),
+        adaptive_loudness=AdaptiveLoudnessConfig(
+            enabled=bool(al_raw.get("enabled", False)),
+            ref_volume=float(min(max(al_raw.get("ref_volume", 0.85), 0.2), 1.0)),
+            max_bass_db=float(min(max(al_raw.get("max_bass_db", 7.5), 0.0), 12.0)),
+            max_treble_db=float(min(max(al_raw.get("max_treble_db", 3.0), 0.0), 6.0)),
+        ),
         output=OutputConfig(
             samplerate_mode=out_mode if out_mode in ("auto", "device") else "auto",
             resampler=out_resampler if out_resampler in ("soxr", "swr") else "swr",
             device_rate=max(0, int(out_raw.get("device_rate", 0) or 0)),
+            device=str(out_raw.get("device", "") or "").strip(),
+            exclusive=bool(out_raw.get("exclusive", False)),
         ),
         chain=chain or list(DEFAULT_DSP_CHAIN),
         chain_invalid=chain_invalid,
