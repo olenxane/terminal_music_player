@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">终端音乐播放器</string>
+    <string name="action_playlist">歌单</string>
+    <string name="action_settings">设置</string>
+    <string name="action_theme">主题</string>
+    <string name="action_spectrum">频谱</string>
+    <string name="action_mode">模式</string>
+    <string name="hint_search">搜索歌曲 / 艺人…</string>
+    <string name="empty_playlist">未发现本地音乐\n请在系统中添加音频文件后下拉刷新</string>
+    <string name="permission_needed">需要读取音频权限才能扫描本地歌曲</string>
+    <string name="playing_mark">播放中</string>
+    <string name="queue_mark">队列</string>
+    <string name="no_lyrics">♪ 暂无歌词</string>
+    <string name="time_placeholder">00:00 / 00:00</string>
+    <string name="eq_title">均衡器</string>
+    <string name="spectrum_title">频谱</string>
+    <string name="playback_title">播放</string>
+    <string name="lyrics_title">歌词</string>
+    <string name="theme_title">主题</string>
+    <string name="library_title">音乐库</string>
+    <string name="save">保存</string>
+    <string name="refresh">刷新</string>
+    <string name="preset">预设</string>
+    <string name="enabled">启用</string>
+    <string name="mode_sequential">顺序播放</string>
+    <string name="mode_shuffle">随机播放</string>
+    <string name="mode_repeat_one">单曲循环</string>
+    <string name="mode_repeat_all">列表循环</string>
+</resources>

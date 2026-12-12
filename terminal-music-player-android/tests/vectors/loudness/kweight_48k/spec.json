@@ -1,0 +1,5 @@
+{
+ "fs": 48000,
+ "coeffs_only": true,
+ "tolerance": 1e-09
+}

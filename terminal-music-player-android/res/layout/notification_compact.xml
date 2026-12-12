@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 前台服务通知的紧凑自定义视图。
+     注意：RemoteViews 在 SystemUI 进程内 inflate，绝不能用 android.R.layout.simple_list_item_2
+     ——其内部 TwoLineListItem 在 Android 12 已删除，会被 BadForegroundServiceNotificationException 杀进程。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:gravity="center_vertical"
+    android:paddingStart="8dp"
+    android:paddingEnd="8dp"
+    android:paddingTop="6dp"
+    android:paddingBottom="6dp">
+
+    <TextView
+        android:id="@android:id/text1"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textSize="14sp"
+        android:textStyle="bold"
+        android:textColor="@android:color/white"
+        android:singleLine="true"
+        android:ellipsize="end" />
+
+    <TextView
+        android:id="@android:id/text2"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textSize="12sp"
+        android:textColor="#CCFFFFFF"
+        android:singleLine="true"
+        android:ellipsize="end" />
+</LinearLayout>

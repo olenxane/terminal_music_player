@@ -1,0 +1,13 @@
+{
+ "fs": 48000,
+ "channels": 2,
+ "params": {
+  "threshold_db": -0.5,
+  "release_ms": 150.0,
+  "true_peak": true
+ },
+ "n_frames": 8192,
+ "seed": 42,
+ "tolerance": 0.0002,
+ "input_is_custom": true
+}

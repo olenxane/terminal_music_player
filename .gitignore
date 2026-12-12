@@ -46,7 +46,6 @@ tests/
 renderer/test_smoke.py
 
 # Android 客户端（不进仓库）
-terminal-music-player-android/
 
 # 运行时数据
 stats_remote.json
@@ -60,3 +59,16 @@ tmp.bat
 # 渲染器测试与基准（不进仓库）
 renderer/lyric_wallpaper/test_*.py
 renderer/lyric_wallpaper/bench_live.py
+
+# Android 客户端（纳入仓库；产物/签名/临时文件不入库）
+# 注意：上面的全局规则 tests/、*.md、*.txt 会误伤 Android 目录，这里逐项取消忽略
+!terminal-music-player-android/
+!terminal-music-player-android/tests/
+!terminal-music-player-android/tests/**
+!terminal-music-player-android/README.md
+!terminal-music-player-android/windows/README.md
+terminal-music-player-android/dist/
+terminal-music-player-android/build/
+terminal-music-player-android/keystore/
+terminal-music-player-android/.agg_tmp*
+terminal-music-player-android/**/__pycache__/

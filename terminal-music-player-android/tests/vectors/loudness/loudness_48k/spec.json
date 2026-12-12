@@ -1,0 +1,9 @@
+{
+ "fs": 48000,
+ "channels": 2,
+ "n_frames": 48000,
+ "seed": 42,
+ "lufs": -6.906378316866138,
+ "tolerance_lu": 0.05,
+ "n_block_means": 7
+}

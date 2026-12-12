@@ -1,0 +1,12 @@
+{
+ "fs": 44100,
+ "channels": 2,
+ "params": {
+  "width": 1.4,
+  "hp_freq_hz": 250.0,
+  "room_mix": 0.2
+ },
+ "n_frames": 8192,
+ "seed": 42,
+ "tolerance": 0.0002
+}

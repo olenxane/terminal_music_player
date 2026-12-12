@@ -1,0 +1,10 @@
+{
+ "fs": 48000,
+ "channels": 2,
+ "params": {
+  "gain_db": -3.0
+ },
+ "n_frames": 8192,
+ "seed": 42,
+ "tolerance": 0.0002
+}

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 默认主题 mint_soda 薄荷汽水 -->
+    <color name="theme_primary">#35D0A5</color>
+    <color name="theme_secondary">#1D7A5F</color>
+    <color name="theme_accent">#4BDBFA</color>
+    <color name="theme_text">#EAFFF7</color>
+    <color name="theme_dim">#5F7D74</color>
+    <color name="theme_bg">#0A1814</color>
+    <color name="theme_bg_bar">#0F221D</color>
+    <color name="theme_panel">#132A23</color>
+    <color name="theme_lyric_current">#74FC69</color>
+    <color name="theme_lyric_context">#7BA79A</color>
+    <color name="theme_progress_track">#1A3D34</color>
+    <color name="spec_low">#9EF01A</color>
+    <color name="spec_mid">#35D0A5</color>
+    <color name="spec_high">#0AA1A1</color>
+</resources>

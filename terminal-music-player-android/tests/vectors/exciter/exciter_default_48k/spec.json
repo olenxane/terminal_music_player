@@ -1,0 +1,11 @@
+{
+ "fs": 48000,
+ "channels": 2,
+ "params": {
+  "freq_hz": 3500.0,
+  "mix": 0.15
+ },
+ "n_frames": 8192,
+ "seed": 42,
+ "tolerance": 0.0002
+}
