@@ -30,6 +30,7 @@ class AdaptiveLoudness(
     private var prevFilters: Array<List<Biquad>>? = null
     private val xfadeTotal = max(1, (fs * 0.020).roundToInt())
     private var xfadePos = 0
+    private var fadePending = false
 
     fun setVolume(volume: Double) {
         val v = max(volume, 1e-4)
@@ -60,6 +61,10 @@ class AdaptiveLoudness(
             proto.add(Biquad.highShelf(trebleHz, curTrebleDb, 0.707, fs.toDouble()))
         }
         prevFilters = curFilters
+        // 对照 python _rebuild_filters：无论旧滤波器是否存在，重建后都从旧输出
+        // （旧为空即直通）20ms 淡入到新输出。旧实现用 old != null 判定淡入，
+        // 首次降低音量（旧为空）时跳过淡入，会在新滤波器启用瞬间产生阶跃。
+        fadePending = true
         xfadePos = 0
         curFilters = if (proto.isEmpty()) null else Array(channels) {
             proto.map { Biquad(it.b0, it.b1, it.b2, it.a1, it.a2) }
@@ -69,6 +74,7 @@ class AdaptiveLoudness(
     fun reset() {
         curFilters?.forEach { ch -> ch.forEach { it.reset() } }
         prevFilters = null
+        fadePending = false
         xfadePos = 0
     }
 
@@ -76,11 +82,12 @@ class AdaptiveLoudness(
         if (!enabled || frames <= 0) return
         val cur = curFilters
         val old = prevFilters
+        // 对照 python：新旧滤波器都为空才直通（fadePending 单独存在时旧=新=空，同样直通）
         if (cur == null && old == null) return
 
         for (f in 0 until frames) {
             val base = f * channels
-            val doFade = old != null && xfadePos < xfadeTotal
+            val doFade = fadePending && xfadePos < xfadeTotal
             val t = if (doFade) (xfadePos + 1).toDouble() / xfadeTotal.toDouble() else 1.0
             val invT = 1.0 - t
             for (ch in 0 until channels) {
@@ -90,9 +97,9 @@ class AdaptiveLoudness(
                 if (cur != null) {
                     for (s in cur[ch]) yNew = s.process(yNew)
                 }
-                if (doFade && old != null) {
+                if (doFade) {
                     var yOld = x
-                    for (s in old[ch]) yOld = s.process(yOld)
+                    if (old != null) for (s in old[ch]) yOld = s.process(yOld)
                     buf[idx] = (yOld * invT + yNew * t).toFloat()
                 } else {
                     buf[idx] = yNew.toFloat()
@@ -102,6 +109,7 @@ class AdaptiveLoudness(
                 xfadePos++
                 if (xfadePos >= xfadeTotal) {
                     prevFilters = null
+                    fadePending = false
                     xfadePos = 0
                 }
             }

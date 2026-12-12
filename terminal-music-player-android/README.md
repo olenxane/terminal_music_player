@@ -30,10 +30,34 @@
 | **均衡器** | 启用、预设、10 段滑杆 + Q、保存/删除自定义预设 |
 | **主题** | 主题列表、8 色 + 频谱渐变、十六进制编辑 |
 | **频谱·歌词·播放** | 柱数/FFT/平滑/高度/占位符；模糊匹配/阈值/偏移/上下文；音量/模式/FPS；标题跑马灯（停留/速度/间隙） |
-| **音质增强** | LUFS 响度、VBE 虚拟低音、软限幅器、谐波激励器、声场展宽（参数完整保存） |
+| **音质增强** | LUFS 响度（含 ReplayGain）、VBE、软限幅、激励器、声场展宽，以及与 Windows 对齐的扩展模块：卷积器（内置 IR）、SBR、动态 EQ、瞬态整形、多段动态、耳机串扰、等响度补偿 |
 | **音频目录** | **添加文件夹 / 文件 / 绝对路径**，可删；独立歌词目录 |
 | **在线音乐** | QQ/网易/B站音质 + 下载目录 |
 | **按键绑定** | 与 TUI 默认键位对齐的 14 项 |
+
+## DSP 模块对照（Windows ↔ Android）
+
+| 模块 | Python | Kotlin | 验证 |
+|---|---|---|---|
+| 均衡器（Matched Biquad / AutoEq） | `mp/equalizer.py` | `dsp/Equalizer.kt` `Biquad.kt` | 黄金向量 5 例 |
+| 虚拟低音 | `mp/vbe.py` | `dsp/VirtualBassEnhancer.kt` | 黄金向量 |
+| 谐波激励器 | `mp/exciter.py` | `dsp/Exciter.kt` | 黄金向量 |
+| 声场展宽（LR4 + FDN 混响） | `mp/stereo_widener.py` | `dsp/StereoWidener.kt` | 黄金向量（M/S 与混响路径分别对拍） |
+| 前瞻真峰值限幅 | `mp/limiter.py` | `dsp/SoftLimiter.kt` | 黄金向量（含低频大电平用例） |
+| 卷积器（UPOLS，1/2/4 声道 IR） | `mp/convolver.py` | `dsp/Convolver.kt` `Resample.kt` `IrIo.kt` | 黄金向量（含 IR 重采样） |
+| SBR 高频重建 | `mp/sbr.py` | `dsp/SpectralBandReplicator.kt` | 黄金向量（手动/自动检测/无截断） |
+| 动态 EQ | `mp/dynamic_eq.py` | `dsp/DynamicEq.kt` | 黄金向量 |
+| 瞬态整形 | `mp/transient_shaper.py` | `dsp/TransientShaper.kt` | 黄金向量 |
+| 多段动态 | `mp/multiband.py` | `dsp/MultibandDynamics.kt` | 黄金向量 |
+| 耳机串扰 | `mp/crossfeed.py` | `dsp/Crossfeed.kt` | 黄金向量（含短于 ITD 的分块） |
+| 等响度补偿 | `mp/adaptive_loudness.py` | `dsp/AdaptiveLoudness.kt` | 黄金向量（含音量联动） |
+| 响度 BS.1770 / ReplayGain | `mp/loudness.py` | `dsp/LoudnessAnalyzer.kt` `audio/ReplayGainReader.kt` | 黄金向量 |
+
+平台差异（不追平）：Windows 的输出设备/WASAPI 独占/重采样器选择/设备配置隔离在 Android 上由系统音频栈接管，没有对应配置。
+SBR 在 Android 上检测前先累积 4096 帧（python 解码块长），因为 media3 常以 1024 帧小块送入，不累积会让"无截断"被永久锁死。
+卷积器 IR 可写内置名（`assets\ir\01_crystal_clear.wav`，与 Windows 配置写法互通）、绝对路径或 `content://` URI。
+
+**每次改 Python DSP 算法后必须**：`python tools/gen_golden_vectors.py` 重算向量，再跑 `tools\run_tests.bat`——否则测试比的是旧向量，"全过"是假象。
 
 ## 功能还原说明
 
@@ -48,7 +72,7 @@
 - **跑马灯**：超长歌名截断滚动（TUI 标题滚动）
 - **统计**：收听 ≥30s 计入 `stats.json`（按天），主界面「统计」按钮查看今日概览+最近播放
 - **热重载**：设置保存后立即生效（TUI `r`）
-- **DSP**：ExoPlayer AudioProcessor 链自研实现。EQ 为 RBJ SOS biquad 级联（与 Python mp/equalizer.py 逐位对齐，黄金向量对拍偏差 ≤6e-8，支持 shelf/HP/LP/任意频点/preamp 的完整规格）；音量为数字增益（0~150% 全量有效）+ 软削波兜底（对齐 Python _soft_clip_inplace）。VBE/激励器/声场展宽/BS.1770 响度/真峰值限幅待后续阶段移植（配置参数已完整持久化）
+- **DSP**：ExoPlayer AudioProcessor 链自研实现，**13 级默认链与 Windows `DEFAULT_DSP_CHAIN` 一致**（loudness → eq → convolver → vbe → exciter → sbr → dynamic_eq → transient → multiband → widener → crossfeed → adaptive_loudness → limiter），全部模块与 Python 参考实现做黄金向量对拍（EQ ≤6e-8，其余 ≤2e-4，多数为 0）。音量为数字增益（0~150%）+ 软削波兜底；链内统一 float 输出，量化只在链尾做一次（TPDF 抖动 + 一阶噪声整形，状态跨块连续）。扩展模块默认全部关闭；升级前存档的旧默认链会自动迁移到 13 级链，用户自定义链保持不变。
 - **主界面快捷开关**（对齐 TUI 按键）：
   - `频谱` → `s` · `主题` → `t` · `模式` → `m`
   - `激励` → `e`（谐波激励器）· `声场` → `w`（声场展宽）
@@ -125,7 +149,7 @@ F:\env\android-sdk\platform-tools\adb install -r F:\env\TerminalMusicPlayer-v1.0
 
 ## 回归测试
 
-`tests/RegressionTests.kt` 为独立 JVM 测试入口，覆盖上一首历史往返、LRC 多时间戳、UTF-8 BOM / GBK / UTF-16 解码、同名大小写与模糊文件匹配。
+`tests/RegressionTests.kt`（17 组回归）为独立 JVM 测试入口，覆盖上一首历史往返、LRC 多时间戳、编码解码、文件匹配、AutoEq 解析、音量斜坡、限幅器低频稳定性、软膝增益、同步 Host 校验等；`tests/DspGoldenTests.kt` 对拍全部 DSP 模块的 Python 黄金向量。
 
 ## 工程结构
 

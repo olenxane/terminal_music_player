@@ -1,0 +1,18 @@
+{
+ "fs": 48000,
+ "channels": 2,
+ "n_frames": 8192,
+ "tolerance": 0.0002,
+ "chunks": [
+  5,
+  7,
+  1000,
+  3000,
+  4180
+ ],
+ "params": {
+  "fcut_hz": 650.0,
+  "feed_db": 9.5,
+  "itd_ms": 0.6
+ }
+}

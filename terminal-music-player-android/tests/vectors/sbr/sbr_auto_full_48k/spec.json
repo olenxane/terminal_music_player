@@ -1,0 +1,18 @@
+{
+ "fs": 48000,
+ "channels": 2,
+ "n_frames": 20480,
+ "tolerance": 0.0002,
+ "chunks": [
+  4096,
+  4096,
+  4096,
+  4096,
+  4096
+ ],
+ "params": {
+  "mix": 0.25,
+  "auto_detect": true,
+  "manual_cutoff_hz": 15500.0
+ }
+}

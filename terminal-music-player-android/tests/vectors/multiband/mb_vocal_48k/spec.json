@@ -1,0 +1,17 @@
+{
+ "fs": 48000,
+ "channels": 2,
+ "n_frames": 8192,
+ "tolerance": 0.0002,
+ "chunks": [
+  1000,
+  3000,
+  4192
+ ],
+ "params": {
+  "preset": "clear_vocal",
+  "low_hz": 200.0,
+  "high_hz": 4000.0,
+  "mix": 0.8
+ }
+}

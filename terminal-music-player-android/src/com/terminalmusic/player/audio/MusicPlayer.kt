@@ -15,6 +15,7 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import com.terminalmusic.player.core.SpectrumAnalyzer
 import com.terminalmusic.player.dsp.ChainAudioProcessor
+import com.terminalmusic.player.dsp.ExtFxParams
 import com.terminalmusic.player.dsp.LoudnessAnalyzer
 import com.terminalmusic.player.dsp.VolumeSoftClipProcessor
 import com.terminalmusic.player.model.AppConfig
@@ -99,6 +100,7 @@ class MusicPlayer(private val context: Context) {
     private val chainProcessor = ChainAudioProcessor()
     private val volumeProcessor = VolumeSoftClipProcessor()
     private val loudnessCache by lazy { LoudnessCache(context) }
+    private val irSource = AndroidIrSource(context)
 
     // 响度分析编排（对照 python 预处理管线的简化版）：
     // generation 防快速切歌时旧测量结果覆盖新曲增益
@@ -153,6 +155,8 @@ class MusicPlayer(private val context: Context) {
             spectrum.reconfigure(newSampleRate = sr)
         }
 
+        // 卷积器 IR 来源：内置 assets/ir、绝对路径、content:// 三种（带解码缓存）
+        chainProcessor.irSource = irSource
         // 前级统一输出 float，链尾按源位深做唯一一次量化（见两处处理器注释）
         volumeProcessor.sourceEncodingProvider = { chainProcessor.sourceEncoding }
         // 单级异常不再静默：首次出现的 (级, 异常类) 写 logcat，便于现场定位
@@ -361,7 +365,8 @@ class MusicPlayer(private val context: Context) {
         widenerEnabled = cfg.widenerEnabled, widenerWidth = cfg.widenerWidth,
         widenerHp = cfg.widenerHpFreqHz, widenerRoom = cfg.widenerRoomMix,
         limiterEnabled = cfg.limiterEnabled, limiterThr = cfg.limiterThresholdDb,
-        limiterRel = cfg.limiterReleaseMs
+        limiterRel = cfg.limiterReleaseMs,
+        extSignature = ExtFxParams.from(cfg).signature()
     )
 
     /** 效果链是否有启用模块（决定电平匹配必要性，对照 python _any_fx_enabled） */
@@ -371,7 +376,8 @@ class MusicPlayer(private val context: Context) {
             ("vbe" in chain && cfg.vbeEnabled) ||
             ("exciter" in chain && cfg.exciterEnabled) ||
             ("widener" in chain && cfg.widenerEnabled) ||
-            ("limiter" in chain && cfg.limiterEnabled)
+            ("limiter" in chain && cfg.limiterEnabled) ||
+            OfflineFxChain.anyExtEnabled(cfg)
     }
 
     /** 增益换算（对照 python _apply_loudness_result） */
@@ -456,7 +462,7 @@ class MusicPlayer(private val context: Context) {
                     onFormatKnown = { fs, ch ->
                         if (!fxBuilt) {
                             fxBuilt = true
-                            offlineFx = OfflineFxChain.create(cfgCopy, fs, ch)
+                            offlineFx = OfflineFxChain.create(cfgCopy, fs, ch, irSource)
                         }
                     },
                     cancelCheck = { gen != loudnessGeneration }
@@ -518,7 +524,8 @@ class MusicPlayer(private val context: Context) {
                 limiterEnabled = cfg.limiterEnabled,
                 limiterThresholdDb = cfg.limiterThresholdDb.toDouble(),
                 limiterReleaseMs = cfg.limiterReleaseMs.toDouble(),
-                loudnessEnabled = cfg.loudnessEnabled
+                loudnessEnabled = cfg.loudnessEnabled,
+                ext = ExtFxParams.from(cfg)
             )
         )
     }

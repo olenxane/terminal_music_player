@@ -187,6 +187,8 @@ def gen_module_vectors():
     # 限幅器低频：40/60Hz 大电平正弦——滑窗单调队列在下降段只入队不弹尾的分支。
     # 通用向量与 1kHz 以上正弦永远走不到这里（P0-1 越界 bug 因此长期未被发现）
     gen_limiter_lowfreq_cases()
+    # P0-3 扩展模块（卷积/多段/串扰/等响度/SBR/动态EQ/瞬态）
+    gen_ext_vectors()
     # 响度计量
     gen_loudness_vectors()
     print(f"\n全部模块向量生成完毕 → {os.path.normpath(vec_root)}")
@@ -245,6 +247,200 @@ def gen_limiter_cases():
         np.save(os.path.join(case_dir, "input.npy"), x)
         np.save(os.path.join(case_dir, "output.npy"), y)
         print(f"✓ limiter/{name}: fs={fs} tp={tp}（越限输入）")
+
+
+# ---------- P0-3 扩展模块向量（convolver/multiband/crossfeed/adaptive_loudness/sbr/dynamic_eq/transient） ----------
+# 这些模块的行为依赖"块长"（动态 EQ/瞬态按 8 帧步进插值、SBR 按块检测、卷积器 FIFO），
+# 因此向量统一带 chunks：Python 与 Kotlin 按同一分块序列喂入，既对拍数值又验证流式连续。
+
+def _save_ext_case(module, name, spec, arrays):
+    case_dir = os.path.join(OUT_DIR, "..", module, name)
+    os.makedirs(case_dir, exist_ok=True)
+    with open(os.path.join(case_dir, "spec.json"), "w", encoding="utf-8") as f:
+        json.dump(spec, f, ensure_ascii=False, indent=1)
+    for key, val in arrays.items():
+        np.save(os.path.join(case_dir, key + ".npy"), val)
+    print(f"✓ {module}/{name}: fs={spec['fs']} frames={spec['n_frames']} chunks={len(spec['chunks'])}")
+
+
+def _run_chunked(make_module, x, chunks, volumes=None):
+    m = make_module()
+    outs = []
+    pos = 0
+    for i, c in enumerate(chunks):
+        if volumes is not None:
+            m.set_volume(volumes[i])
+        outs.append(m.process(x[pos:pos + c].copy()))
+        pos += c
+    assert pos == x.shape[0], "chunks 之和必须等于输入帧数"
+    return np.concatenate(outs, axis=0).astype(np.float32)
+
+
+def _make_drums(n, fs, seed=7):
+    """周期性鼓点：噪声爆发 + 60Hz 低频踢鼓，指数衰减（触发瞬态整形/低频托举/压缩）"""
+    rng = np.random.RandomState(seed)
+    sig = np.zeros(n)
+    step = int(fs * 0.25)
+    for s in range(1000, n, step):
+        m = n - s
+        k = np.arange(m)
+        env = np.exp(-k / (fs * 0.04))
+        sig[s:] += env * (0.3 * rng.uniform(-1, 1, m) + 0.5 * np.sin(2 * np.pi * 60 * k / fs))
+    sig += 0.01 * rng.uniform(-1, 1, n)
+    sig = np.clip(sig, -1.0, 1.0)
+    return np.stack([sig, np.roll(sig, 5)], axis=1)
+
+
+def _make_mix(n, fs):
+    x = 0.5 * make_input(n, 2, 42).astype(np.float64) + 0.5 * _make_drums(n, fs)
+    return np.clip(x, -1.0, 1.0).astype(np.float32)
+
+
+def _make_sibilant(n, fs):
+    x = 0.4 * make_input(n, 2, 11).astype(np.float64) + 0.5 * _make_drums(n, fs, seed=9)
+    t = np.arange(n) / fs
+    for s, e in ((1500, 3000), (5000, 6500)):
+        x[s:e, 0] += 0.6 * np.sin(2 * np.pi * 6500 * t[s:e])
+        x[s:e, 1] += 0.5 * np.sin(2 * np.pi * 6800 * t[s:e])
+    return np.clip(x, -1.0, 1.0).astype(np.float32)
+
+
+def _make_ir(frames, ch, seed=3, decay=0.0008):
+    rng = np.random.RandomState(seed)
+    t = np.arange(frames)
+    ir = rng.uniform(-1, 1, (frames, ch)) * np.exp(-t * decay)[:, None]
+    ir[0, :] += 1.0
+    if ch == 4:  # True Stereo [LL, LR, RL, RR]：交叉通路较弱
+        ir[:, 1] *= 0.3
+        ir[:, 2] *= 0.3
+    return ir.astype(np.float64)
+
+
+def _split(n, *heads):
+    rest = n - sum(heads)
+    assert rest > 0
+    return list(heads) + [rest]
+
+
+def gen_ext_vectors():
+    from mp.convolver import Convolver
+    from mp.multiband import MultibandDynamics
+    from mp.crossfeed import Crossfeed
+    from mp.adaptive_loudness import AdaptiveLoudness
+    from mp.sbr import SpectralBandReplicator
+    from mp.dynamic_eq import DynamicEQ
+    from mp.transient_shaper import TransientShaper
+
+    N = 8192
+
+    # ---- 卷积器：同采样率立体声 / 4ch True Stereo + 44.1k→48k IR 重采样 / 单声道 IR 不归一化 ----
+    for name, fs, ir_fs, ir_ch, ir_len, block, mix, gain, norm, chunks in [
+        ("conv_stereo_44k", 44100, 44100, 2, 1500, 256, 1.0, 0.0, True, [N]),
+        ("conv_true4_resample_48k", 48000, 44100, 4, 3000, 512, 0.7, -3.0, True, _split(N, 1000, 3000)),
+        ("conv_mono_nonorm_44k", 44100, 44100, 1, 800, 128, 1.0, 6.0, False, _split(N, 511, 2048)),
+    ]:
+        ir = _make_ir(ir_len, ir_ch)
+        x = _make_mix(N, fs)
+        y = _run_chunked(lambda: _conv_factory(Convolver, fs, ir, ir_fs, mix, gain, norm, block), x, chunks)
+        _save_ext_case("convolver", name, {
+            "fs": fs, "channels": 2, "n_frames": N, "tolerance": 2e-4, "chunks": chunks,
+            "ir_fs": ir_fs, "ir_ch": ir_ch,
+            "params": {"mix": mix, "gain_db": gain, "auto_normalize": norm, "block_size": block},
+        }, {"input": x, "output": y, "ir": ir})
+
+    # ---- 多段动态 ----
+    for name, fs, preset, low, high, mix, chunks in [
+        ("mb_master_44k", 44100, "master_hd", 180.0, 3500.0, 1.0, [N]),
+        ("mb_vocal_48k", 48000, "clear_vocal", 200.0, 4000.0, 0.8, _split(N, 1000, 3000)),
+    ]:
+        x = _make_mix(N, fs)
+        y = _run_chunked(lambda: MultibandDynamics(fs=fs, channels=2, preset=preset, low_hz=low,
+                                                    high_hz=high, mix=mix), x, chunks)
+        _save_ext_case("multiband", name, {
+            "fs": fs, "channels": 2, "n_frames": N, "tolerance": 2e-4, "chunks": chunks,
+            "params": {"preset": preset, "low_hz": low, "high_hz": high, "mix": mix},
+        }, {"input": x, "output": y})
+
+    # ---- 耳机串扰（含 chunk 短于 ITD 延迟的分支） ----
+    for name, fs, fcut, feed, itd, chunks in [
+        ("cf_default_44k", 44100, 700.0, 4.5, 0.25, [N]),
+        ("cf_custom_48k", 48000, 650.0, 9.5, 0.6, _split(N, 5, 7, 1000, 3000)),
+    ]:
+        x = _make_mix(N, fs)
+        y = _run_chunked(lambda: Crossfeed(fs=fs, channels=2, fcut_hz=fcut, feed_db=feed, itd_ms=itd), x, chunks)
+        _save_ext_case("crossfeed", name, {
+            "fs": fs, "channels": 2, "n_frames": N, "tolerance": 2e-4, "chunks": chunks,
+            "params": {"fcut_hz": fcut, "feed_db": feed, "itd_ms": itd},
+        }, {"input": x, "output": y})
+
+    # ---- 等响度补偿（音量联动，含中途换音量与回到参考音量） ----
+    for name, fs, chunks, vols in [
+        ("al_vol03_44k", 44100, [N], [0.3]),
+        ("al_sweep_48k", 48000, [2000, 2000, 2000, 2192], [0.9, 0.5, 0.2, 0.8]),
+    ]:
+        x = _make_mix(N, fs)
+        y = _run_chunked(lambda: AdaptiveLoudness(fs=fs, channels=2), x, chunks, volumes=vols)
+        _save_ext_case("adaptive_loudness", name, {
+            "fs": fs, "channels": 2, "n_frames": N, "tolerance": 2e-4, "chunks": chunks,
+            "volumes": vols,
+            "params": {"ref_volume": 0.85, "max_bass_db": 7.5, "max_treble_db": 3.0},
+        }, {"input": x, "output": y})
+
+    # ---- 动态 EQ ----
+    for name, fs, freq, thr, cut, punch, chunks in [
+        ("deq_deess_punch_44k", 44100, 6500.0, -24.0, 6.0, 3.0, _split(N, 1003, 2999)),
+        ("deq_deess_48k", 48000, 5500.0, -30.0, 9.0, 0.0, [N]),
+    ]:
+        x = _make_sibilant(N, fs)
+        y = _run_chunked(lambda: DynamicEQ(fs=fs, channels=2, deess_freq_hz=freq, deess_threshold_db=thr,
+                                            deess_max_cut_db=cut, bass_punch_db=punch), x, chunks)
+        _save_ext_case("dynamic_eq", name, {
+            "fs": fs, "channels": 2, "n_frames": N, "tolerance": 2e-4, "chunks": chunks,
+            "params": {"deess_freq_hz": freq, "deess_threshold_db": thr,
+                       "deess_max_cut_db": cut, "bass_punch_db": punch},
+        }, {"input": x, "output": y})
+
+    # ---- 瞬态整形 ----
+    for name, fs, atk, sus, chunks in [
+        ("trn_attack_44k", 44100, 3.0, -3.0, _split(N, 1003, 2999)),
+        ("trn_sustain_48k", 48000, -2.0, 4.0, [N]),
+    ]:
+        x = np.clip(_make_drums(N, fs) + 0.05 * make_input(N, 2, 5).astype(np.float64), -1, 1).astype(np.float32)
+        y = _run_chunked(lambda: TransientShaper(fs=fs, channels=2, attack_db=atk, sustain_db=sus), x, chunks)
+        _save_ext_case("transient", name, {
+            "fs": fs, "channels": 2, "n_frames": N, "tolerance": 2e-4, "chunks": chunks,
+            "params": {"attack_db": atk, "sustain_db": sus},
+        }, {"input": x, "output": y})
+
+    # ---- SBR：手动截断（必走 OLA 合成路径）/ 自动检测砖墙 / 自动检测全频段（应直通） ----
+    M = 4096 * 5
+    rng = np.random.RandomState(21)
+    noise = rng.uniform(-1, 1, (M, 2)) * 0.25
+    full = noise.copy()
+    spec_ = np.fft.rfft(noise, axis=0)
+    freqs = np.fft.rfftfreq(M, 1.0 / 44100)
+    spec_[freqs > 16500.0, :] = 0.0
+    brick = np.fft.irfft(spec_, n=M, axis=0)
+    sbr_chunks = [4096] * 5
+    for name, fs, sig, auto, manual, mix in [
+        ("sbr_manual_44k", 44100, noise, False, 15500.0, 0.3),
+        ("sbr_auto_brick_44k", 44100, brick, True, 15500.0, 0.25),
+        ("sbr_auto_full_48k", 48000, full, True, 15500.0, 0.25),
+    ]:
+        x = sig.astype(np.float32)
+        y = _run_chunked(lambda: SpectralBandReplicator(fs=fs, channels=2, mix=mix, auto_detect=auto,
+                                                         manual_cutoff_hz=manual), x, sbr_chunks)
+        _save_ext_case("sbr", name, {
+            "fs": fs, "channels": 2, "n_frames": M, "tolerance": 2e-4, "chunks": sbr_chunks,
+            "params": {"mix": mix, "auto_detect": auto, "manual_cutoff_hz": manual},
+        }, {"input": x, "output": y})
+
+
+def _conv_factory(Convolver, fs, ir, ir_fs, mix, gain, norm, block):
+    c = Convolver(fs=fs, channels=2, ir_path="", mix=mix, gain_db=gain,
+                  auto_normalize=norm, block_size=block)
+    c.load_ir_array(ir, ir_fs=ir_fs)
+    return c
 
 
 def gen_loudness_vectors():

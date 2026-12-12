@@ -177,6 +177,7 @@ class SettingsActivity : Activity() {
         eqQs.clear()
         themeFieldEdits.clear()
         dspViews.clear()
+        extViews = null
         keybindEdits.clear()
         content.tag = null
         content.removeAllViews()
@@ -928,13 +929,168 @@ class SettingsActivity : Activity() {
         val wiR = numberEdit(cfg.widenerRoomMix.toString())
         content.addView(wiR)
 
-        content.addView(hint("各模块独立开关，全部关闭时为纯净输出。EQ→VBE→激励→展宽→响度→限幅。Android 上 VBE/展宽/响度用系统 audiofx 近似；激励器与软限幅参数完整保存。"))
+        buildExtModulesSection()
+
+        content.addView(hint("各模块独立开关，全部关闭时为纯净输出。处理顺序由 chain 决定（与 Windows 默认链一致），" +
+            "所有模块均为自研 DSP，与 Windows 端黄金向量对拍通过。扩展模块默认关闭，开启后点「保存并热重载」生效。"))
         dspViews["le"] = Pair(le, leT)
         dspViews["leSrc"] = Pair(leSrc, leRef)
         dspViews["vb"] = Pair(vb, vbG)
         dspViews["li"] = Triple(li, liT, liR)
         dspViews["ex"] = Triple(ex, exF, exM)
         dspViews["wi"] = arrayListOf<Any>(wi, wiW, wiH, wiR)
+    }
+
+    // ---- P0-3 扩展模块控件（与 Windows 链新增的 7 个模块一一对应）----
+    private class ExtViews {
+        lateinit var cvOn: CheckBox; lateinit var cvIr: Spinner; lateinit var cvPath: EditText
+        lateinit var cvMix: EditText; lateinit var cvGain: EditText
+        lateinit var cvNorm: CheckBox; lateinit var cvBlock: EditText
+        lateinit var sbrOn: CheckBox; lateinit var sbrMix: EditText
+        lateinit var sbrAuto: CheckBox; lateinit var sbrCut: EditText
+        lateinit var deqOn: CheckBox; lateinit var deqFreq: EditText; lateinit var deqThr: EditText
+        lateinit var deqCut: EditText; lateinit var deqPunch: EditText
+        lateinit var trnOn: CheckBox; lateinit var trnAtk: EditText; lateinit var trnSus: EditText
+        lateinit var mbOn: CheckBox; lateinit var mbPreset: Spinner
+        lateinit var mbLow: EditText; lateinit var mbHigh: EditText; lateinit var mbMix: EditText
+        lateinit var cfOn: CheckBox; lateinit var cfFcut: EditText
+        lateinit var cfFeed: EditText; lateinit var cfItd: EditText
+        lateinit var alOn: CheckBox; lateinit var alRef: EditText
+        lateinit var alBass: EditText; lateinit var alTreble: EditText
+        var builtinIrs: List<String> = emptyList()
+    }
+
+    private var extViews: ExtViews? = null
+
+    private val mbPresets = listOf("master_hd", "clear_vocal", "deep_bass", "custom")
+
+    private fun buildExtModulesSection() {
+        val v = ExtViews()
+        extViews = v
+
+        content.addView(sectionTitle("卷积器 (Convolver) · 脉冲响应"))
+        v.cvOn = check("启用卷积器（空间混响 / 耳机校准 / 虚拟音箱）", cfg.convolverEnabled)
+        content.addView(v.cvOn)
+        content.addView(label("内置 IR（选「自定义路径」则使用下方路径）"))
+        v.builtinIrs = com.terminalmusic.player.audio.AndroidIrSource.listBuiltin(this)
+        v.cvIr = Spinner(this)
+        val irNames = listOf("自定义路径") + v.builtinIrs
+        v.cvIr.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, irNames)
+        // 配置里可能是 Windows 写法 `assets\ir\xx.wav` 或裸文件名，取文件名匹配内置项
+        val curName = cfg.convolverIrPath.replace('\\', '/').substringAfterLast('/')
+        val idx = v.builtinIrs.indexOf(curName)
+        v.cvIr.setSelection(if (idx >= 0 && !cfg.convolverIrPath.startsWith("content://")) idx + 1 else 0)
+        content.addView(v.cvIr)
+        content.addView(label("自定义 IR 路径（绝对路径或 content:// URI，WAV：1/2/4 声道，自动重采样）"))
+        v.cvPath = textEdit(if (idx >= 0) "" else cfg.convolverIrPath)
+        content.addView(v.cvPath)
+        content.addView(label("干湿混合 (0~1)"))
+        v.cvMix = numberEdit(cfg.convolverMix.toString()); content.addView(v.cvMix)
+        content.addView(label("输出增益 (dB, ±24)"))
+        v.cvGain = numberEdit(cfg.convolverGainDb.toString()); content.addView(v.cvGain)
+        v.cvNorm = check("自动归一化 IR 能量", cfg.convolverAutoNormalize); content.addView(v.cvNorm)
+        content.addView(label("分段块长（≥64，建议 512~2048；越大越省电、延迟越高）"))
+        v.cvBlock = numberEdit(cfg.convolverBlockSize.toString()); content.addView(v.cvBlock)
+
+        content.addView(sectionTitle("频谱修复 (SBR 高频重建)"))
+        v.sbrOn = check("启用 SBR（有损音源高频截断检测 + 空气感重建，无截断自动直通）", cfg.sbrEnabled)
+        content.addView(v.sbrOn)
+        content.addView(label("混合量 (0~0.6)"))
+        v.sbrMix = numberEdit(cfg.sbrMix.toString()); content.addView(v.sbrMix)
+        v.sbrAuto = check("自动检测截断频率", cfg.sbrAutoDetect); content.addView(v.sbrAuto)
+        content.addView(label("手动截断频率 (Hz, 10000~18500，关闭自动检测时生效)"))
+        v.sbrCut = numberEdit(cfg.sbrManualCutoffHz.toString()); content.addView(v.sbrCut)
+
+        content.addView(sectionTitle("动态 EQ (De-esser / 低频托举)"))
+        v.deqOn = check("启用动态 EQ", cfg.dynEqEnabled); content.addView(v.deqOn)
+        content.addView(label("齿音中心频率 (Hz, 3500~10000)"))
+        v.deqFreq = numberEdit(cfg.dynEqDeessFreqHz.toString()); content.addView(v.deqFreq)
+        content.addView(label("齿音阈值 (dB, -48~-6)"))
+        v.deqThr = numberEdit(cfg.dynEqDeessThresholdDb.toString()); content.addView(v.deqThr)
+        content.addView(label("最大衰减 (dB, 0~12)"))
+        v.deqCut = numberEdit(cfg.dynEqDeessMaxCutDb.toString()); content.addView(v.deqCut)
+        content.addView(label("低频托举 (dB, 0~4)"))
+        v.deqPunch = numberEdit(cfg.dynEqBassPunchDb.toString()); content.addView(v.deqPunch)
+
+        content.addView(sectionTitle("瞬态整形 (Transient Shaper)"))
+        v.trnOn = check("启用瞬态整形", cfg.transientEnabled); content.addView(v.trnOn)
+        content.addView(label("起音 Attack (dB, ±6)"))
+        v.trnAtk = numberEdit(cfg.transientAttackDb.toString()); content.addView(v.trnAtk)
+        content.addView(label("延音 Sustain (dB, ±6)"))
+        v.trnSus = numberEdit(cfg.transientSustainDb.toString()); content.addView(v.trnSus)
+
+        content.addView(sectionTitle("多段动态 (Multiband, LR4 三段)"))
+        v.mbOn = check("启用多段动态", cfg.multibandEnabled); content.addView(v.mbOn)
+        content.addView(label("预设"))
+        v.mbPreset = Spinner(this)
+        v.mbPreset.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+            listOf("臻品母带 master_hd", "清亮人声 clear_vocal", "澎湃低音 deep_bass", "自定义 custom"))
+        v.mbPreset.setSelection(mbPresets.indexOf(cfg.multibandPreset).coerceAtLeast(0))
+        content.addView(v.mbPreset)
+        content.addView(label("低/中分频 (Hz, 60~500)"))
+        v.mbLow = numberEdit(cfg.multibandLowHz.toString()); content.addView(v.mbLow)
+        content.addView(label("中/高分频 (Hz, 1200~8000)"))
+        v.mbHigh = numberEdit(cfg.multibandHighHz.toString()); content.addView(v.mbHigh)
+        content.addView(label("混合量 (0~1)"))
+        v.mbMix = numberEdit(cfg.multibandMix.toString()); content.addView(v.mbMix)
+
+        content.addView(sectionTitle("耳机串扰 (Crossfeed)"))
+        v.cfOn = check("启用串扰（缓解耳机头中效应）", cfg.crossfeedEnabled); content.addView(v.cfOn)
+        content.addView(label("截止频率 (Hz, 300~2000)"))
+        v.cfFcut = numberEdit(cfg.crossfeedFcutHz.toString()); content.addView(v.cfFcut)
+        content.addView(label("馈送衰减 (dB, 1~15)"))
+        v.cfFeed = numberEdit(cfg.crossfeedFeedDb.toString()); content.addView(v.cfFeed)
+        content.addView(label("双耳时间差 ITD (ms, 0~1)"))
+        v.cfItd = numberEdit(cfg.crossfeedItdMs.toString()); content.addView(v.cfItd)
+
+        content.addView(sectionTitle("等响度补偿 (ISO 226)"))
+        v.alOn = check("启用等响度补偿（小音量自动补低/高频）", cfg.adaptiveEnabled); content.addView(v.alOn)
+        content.addView(label("参考音量 (0.2~1)"))
+        v.alRef = numberEdit(cfg.adaptiveRefVolume.toString()); content.addView(v.alRef)
+        content.addView(label("最大低频补偿 (dB, 0~12)"))
+        v.alBass = numberEdit(cfg.adaptiveMaxBassDb.toString()); content.addView(v.alBass)
+        content.addView(label("最大高频补偿 (dB, 0~6)"))
+        v.alTreble = numberEdit(cfg.adaptiveMaxTrebleDb.toString()); content.addView(v.alTreble)
+    }
+
+    private fun collectExtModules() {
+        val v = extViews ?: return
+        fun f(e: EditText, cur: Float) = e.text.toString().toFloatOrNull() ?: cur
+        cfg.convolverEnabled = v.cvOn.isChecked
+        val sel = v.cvIr.selectedItemPosition
+        cfg.convolverIrPath = if (sel > 0 && sel - 1 < v.builtinIrs.size) {
+            // 内置 IR 用 Windows 同款写法，便于两端配置互通
+            "assets\\ir\\" + v.builtinIrs[sel - 1]
+        } else v.cvPath.text.toString().trim()
+        cfg.convolverMix = f(v.cvMix, cfg.convolverMix).coerceIn(0f, 1f)
+        cfg.convolverGainDb = f(v.cvGain, cfg.convolverGainDb).coerceIn(-24f, 24f)
+        cfg.convolverAutoNormalize = v.cvNorm.isChecked
+        cfg.convolverBlockSize = (v.cvBlock.text.toString().toIntOrNull() ?: cfg.convolverBlockSize).coerceAtLeast(64)
+        cfg.sbrEnabled = v.sbrOn.isChecked
+        cfg.sbrMix = f(v.sbrMix, cfg.sbrMix).coerceIn(0f, 0.6f)
+        cfg.sbrAutoDetect = v.sbrAuto.isChecked
+        cfg.sbrManualCutoffHz = f(v.sbrCut, cfg.sbrManualCutoffHz).coerceIn(10000f, 18500f)
+        cfg.dynEqEnabled = v.deqOn.isChecked
+        cfg.dynEqDeessFreqHz = f(v.deqFreq, cfg.dynEqDeessFreqHz).coerceIn(3500f, 10000f)
+        cfg.dynEqDeessThresholdDb = f(v.deqThr, cfg.dynEqDeessThresholdDb).coerceIn(-48f, -6f)
+        cfg.dynEqDeessMaxCutDb = f(v.deqCut, cfg.dynEqDeessMaxCutDb).coerceIn(0f, 12f)
+        cfg.dynEqBassPunchDb = f(v.deqPunch, cfg.dynEqBassPunchDb).coerceIn(0f, 4f)
+        cfg.transientEnabled = v.trnOn.isChecked
+        cfg.transientAttackDb = f(v.trnAtk, cfg.transientAttackDb).coerceIn(-6f, 6f)
+        cfg.transientSustainDb = f(v.trnSus, cfg.transientSustainDb).coerceIn(-6f, 6f)
+        cfg.multibandEnabled = v.mbOn.isChecked
+        cfg.multibandPreset = mbPresets.getOrElse(v.mbPreset.selectedItemPosition) { "master_hd" }
+        cfg.multibandLowHz = f(v.mbLow, cfg.multibandLowHz).coerceIn(60f, 500f)
+        cfg.multibandHighHz = f(v.mbHigh, cfg.multibandHighHz).coerceIn(1200f, 8000f)
+        cfg.multibandMix = f(v.mbMix, cfg.multibandMix).coerceIn(0f, 1f)
+        cfg.crossfeedEnabled = v.cfOn.isChecked
+        cfg.crossfeedFcutHz = f(v.cfFcut, cfg.crossfeedFcutHz).coerceIn(300f, 2000f)
+        cfg.crossfeedFeedDb = f(v.cfFeed, cfg.crossfeedFeedDb).coerceIn(1f, 15f)
+        cfg.crossfeedItdMs = f(v.cfItd, cfg.crossfeedItdMs).coerceIn(0f, 1f)
+        cfg.adaptiveEnabled = v.alOn.isChecked
+        cfg.adaptiveRefVolume = f(v.alRef, cfg.adaptiveRefVolume).coerceIn(0.2f, 1f)
+        cfg.adaptiveMaxBassDb = f(v.alBass, cfg.adaptiveMaxBassDb).coerceIn(0f, 12f)
+        cfg.adaptiveMaxTrebleDb = f(v.alTreble, cfg.adaptiveMaxTrebleDb).coerceIn(0f, 6f)
     }
 
     // ========== 5 音频目录 ==========
@@ -1285,6 +1441,7 @@ class SettingsActivity : Activity() {
                         cfg.widenerRoomMix =
                             (it[3] as EditText).text.toString().toFloatOrNull() ?: cfg.widenerRoomMix
                     }
+                    collectExtModules()
                 }
                 4 -> {
                     if (::lyricsDirEdit.isInitialized) {

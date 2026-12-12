@@ -48,17 +48,34 @@ class Convolver(
     private var dryQueueL = DoubleArray(0)
     private var dryQueueR = DoubleArray(0)
 
-    /** 加载脉冲响应：ir 为交错数组，irCh 为声道数（1 / 2 / 4）。 */
-    fun loadIr(ir: DoubleArray, irCh: Int) {
-        val frames = if (irCh > 0) ir.size / irCh else 0
-        if (frames <= 0) {
+    /** 加载已解码的 IR（WAV 解析产物）：先重采样到播放采样率，再归一化/分段 */
+    fun loadIrData(d: IrData) = loadIr(d.interleaved, d.channels, d.sampleRate)
+
+    /**
+     * 加载脉冲响应：ir 为交错数组，irCh 为声道数（1 / 2 / 4；其它取前 2 路），
+     * irFs 为 IR 自身采样率——与播放采样率不同时先 resample_poly（对照 python
+     * load_ir_array：归一化与分段都在目标采样率上进行）。
+     */
+    fun loadIr(ir: DoubleArray, irCh: Int, irFs: Int = fs) {
+        val srcFrames = if (irCh > 0) ir.size / irCh else 0
+        if (srcFrames <= 0) {
             clearIr()
             return
         }
         val useCh = if (irCh in intArrayOf(1, 2, 4)) irCh else 2
-        val cols = Array(useCh) { c -> DoubleArray(frames) { f -> ir[f * irCh + c] } }
+        val rawCols = Array(useCh) { c -> DoubleArray(srcFrames) { f -> ir[f * irCh + c] } }
+        val cols = if (irFs > 0 && irFs != fs) {
+            Array(useCh) { c -> Resample.resamplePoly(rawCols[c], fs, irFs) }
+        } else rawCols
+        val frames = cols[0].size
+        if (frames <= 0) {
+            clearIr()
+            return
+        }
 
         if (autoNormalize) {
+            // 能量与频域峰值联合归一化（对照 python：防长混响 IR 响度剧变、窄带共振峰过载）
+            val nFft = 1 shl max(10, 32 - Integer.numberOfLeadingZeros(frames - 1))
             val norm = if (useCh == 4) {
                 var eL = 0.0
                 var eR = 0.0
@@ -66,15 +83,27 @@ class Convolver(
                     eL += cols[0][i] * cols[0][i] + cols[2][i] * cols[2][i]
                     eR += cols[1][i] * cols[1][i] + cols[3][i] * cols[3][i]
                 }
-                sqrt(max(max(eL, eR), 1e-18))
+                val eNorm = sqrt(max(max(eL, eR), 1e-18))
+                val hLL = spectrumMag(cols[0], nFft)
+                val hLR = spectrumMag(cols[1], nFft)
+                val hRL = spectrumMag(cols[2], nFft)
+                val hRR = spectrumMag(cols[3], nFft)
+                var peak = 1e-18
+                for (k in hLL.indices) {
+                    peak = max(peak, max(hLL[k] + hRL[k], hLR[k] + hRR[k]))
+                }
+                // 混响 IR 允许有限峰均比（+6 dB），超出部分压回
+                max(eNorm, peak * 0.5)
             } else {
                 var eMax = 0.0
+                var peak = 1e-18
                 for (c in 0 until useCh) {
                     var e = 0.0
                     for (i in 0 until frames) e += cols[c][i] * cols[c][i]
                     if (e > eMax) eMax = e
+                    for (m in spectrumMag(cols[c], nFft)) if (m > peak) peak = m
                 }
-                sqrt(max(eMax, 1e-18))
+                max(sqrt(max(eMax, 1e-18)), peak * 0.5)
             }
             for (c in 0 until useCh) {
                 for (i in 0 until frames) cols[c][i] /= norm
@@ -274,6 +303,15 @@ class Convolver(
     }
 
     companion object {
+        /** rfft 幅度谱（等价 np.abs(np.fft.rfft(col, n=nFft))，nFft 为 2 的幂且 ≥ col.size） */
+        private fun spectrumMag(col: DoubleArray, nFft: Int): DoubleArray {
+            val re = DoubleArray(nFft)
+            val im = DoubleArray(nFft)
+            System.arraycopy(col, 0, re, 0, minOf(col.size, nFft))
+            fftInPlace(re, im, inverse = false)
+            return DoubleArray(nFft / 2 + 1) { sqrt(re[it] * re[it] + im[it] * im[it]) }
+        }
+
         private fun nextPow2(v: Int): Int {
             var p = 1
             while (p < v) p = p shl 1

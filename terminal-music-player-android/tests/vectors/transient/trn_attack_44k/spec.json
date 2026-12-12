@@ -1,0 +1,15 @@
+{
+ "fs": 44100,
+ "channels": 2,
+ "n_frames": 8192,
+ "tolerance": 0.0002,
+ "chunks": [
+  1003,
+  2999,
+  4190
+ ],
+ "params": {
+  "attack_db": 3.0,
+  "sustain_db": -3.0
+ }
+}

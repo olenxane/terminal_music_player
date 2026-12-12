@@ -1,0 +1,17 @@
+{
+ "fs": 44100,
+ "channels": 2,
+ "n_frames": 8192,
+ "tolerance": 0.0002,
+ "chunks": [
+  8192
+ ],
+ "volumes": [
+  0.3
+ ],
+ "params": {
+  "ref_volume": 0.85,
+  "max_bass_db": 7.5,
+  "max_treble_db": 3.0
+ }
+}

@@ -47,8 +47,11 @@ data class AppConfig(
     var eqAutoEqBands: String = "",
     var eqAutoEqPreampDb: Float = 0f,
     // DSP 音质增强
+    // 默认链与 Windows mp/config.py DEFAULT_DSP_CHAIN 一致（13 级）
     var dspChain: MutableList<String> = mutableListOf(
-        "eq", "vbe", "exciter", "widener", "loudness", "limiter"
+        "loudness", "eq", "convolver", "vbe", "exciter", "sbr",
+        "dynamic_eq", "transient", "multiband", "widener", "crossfeed",
+        "adaptive_loudness", "limiter"
     ),
     var loudnessEnabled: Boolean = false,
     var loudnessTargetLufs: Float = -16f,
@@ -69,6 +72,46 @@ data class AppConfig(
     var widenerWidth: Float = 1.3f,
     var widenerHpFreqHz: Float = 250f,
     var widenerRoomMix: Float = 0f,
+    // ---- P0-3：与 Windows 链对齐的扩展模块（默认值同 mp/config.py，全部默认关闭）----
+    // 卷积器：irPath 可写内置 IR（`assets\ir\01_crystal_clear.wav` 或文件名）、
+    // 绝对路径或 content:// URI
+    var convolverEnabled: Boolean = false,
+    var convolverIrPath: String = "",
+    var convolverMix: Float = 1f,
+    var convolverGainDb: Float = 0f,
+    var convolverAutoNormalize: Boolean = true,
+    var convolverBlockSize: Int = 1024,
+    // 频谱截断检测 + SBR 高频重建
+    var sbrEnabled: Boolean = false,
+    var sbrMix: Float = 0.25f,
+    var sbrAutoDetect: Boolean = true,
+    var sbrManualCutoffHz: Float = 15500f,
+    // 动态 EQ（De-esser + 低频托举）
+    var dynEqEnabled: Boolean = false,
+    var dynEqDeessFreqHz: Float = 6500f,
+    var dynEqDeessThresholdDb: Float = -24f,
+    var dynEqDeessMaxCutDb: Float = 6f,
+    var dynEqBassPunchDb: Float = 0f,
+    // 瞬态整形
+    var transientEnabled: Boolean = false,
+    var transientAttackDb: Float = 1.5f,
+    var transientSustainDb: Float = 0f,
+    // 多段动态
+    var multibandEnabled: Boolean = false,
+    var multibandPreset: String = "master_hd",
+    var multibandLowHz: Float = 180f,
+    var multibandHighHz: Float = 3500f,
+    var multibandMix: Float = 1f,
+    // 耳机串扰
+    var crossfeedEnabled: Boolean = false,
+    var crossfeedFcutHz: Float = 700f,
+    var crossfeedFeedDb: Float = 4.5f,
+    var crossfeedItdMs: Float = 0.25f,
+    // ISO 226 等响度动态补偿
+    var adaptiveEnabled: Boolean = false,
+    var adaptiveRefVolume: Float = 0.85f,
+    var adaptiveMaxBassDb: Float = 7.5f,
+    var adaptiveMaxTrebleDb: Float = 3f,
     // 在线音乐（仅配置项，播放能力后续扩展）
     var qqQuality: Int = 320,
     var wyQuality: String = "exhigh",

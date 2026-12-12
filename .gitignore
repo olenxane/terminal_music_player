@@ -66,6 +66,8 @@ renderer/lyric_wallpaper/bench_live.py
 !terminal-music-player-android/tests/
 !terminal-music-player-android/tests/**
 !terminal-music-player-android/README.md
+!terminal-music-player-android/assets/
+!terminal-music-player-android/assets/**
 !terminal-music-player-android/windows/README.md
 terminal-music-player-android/dist/
 terminal-music-player-android/build/

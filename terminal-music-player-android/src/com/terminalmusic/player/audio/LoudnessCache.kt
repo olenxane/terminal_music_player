@@ -69,7 +69,10 @@ class LoudnessCache(context: Context) {
             vbeEnabled: Boolean, vbeGain: Float,
             exciterEnabled: Boolean, exciterFreq: Float, exciterMix: Float,
             widenerEnabled: Boolean, widenerWidth: Float, widenerHp: Float, widenerRoom: Float,
-            limiterEnabled: Boolean, limiterThr: Float, limiterRel: Float
+            limiterEnabled: Boolean, limiterThr: Float, limiterRel: Float,
+            // P0-3 扩展模块签名段（ExtFxParams.signature()）：任一参数变化即换 key，
+            // 避免热重载后命中旧链路测得的过期 wet 响度
+            extSignature: String = ""
         ): String {
             return buildString {
                 append(chain.joinToString(","))
@@ -78,6 +81,7 @@ class LoudnessCache(context: Context) {
                 append("|exc=${if (exciterEnabled) 1 else 0}:$exciterFreq:$exciterMix")
                 append("|wid=${if (widenerEnabled) 1 else 0}:$widenerWidth:$widenerHp:$widenerRoom")
                 append("|lim=${if (limiterEnabled) 1 else 0}:$limiterThr:$limiterRel")
+                append(extSignature)
             }
         }
     }

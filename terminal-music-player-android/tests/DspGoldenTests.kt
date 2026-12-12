@@ -197,6 +197,7 @@ fun main(args: Array<String>) {
     val root = if (args.isNotEmpty()) File(args[0]) else File("tests/vectors")
     testDspGolden(root)
     testModuleGolden(root)
+    testExtModuleGolden(root)
     testLoudnessGolden(root)
     println("PASS: DSP 黄金向量对拍全部通过")
 }
@@ -279,6 +280,128 @@ private fun runModuleCase(module: String, dir: File) {
         val c = if (maxIdx >= 0) maxIdx % channels else -1
         println("    首峰 frame=$f ch=$c kt=${buf[maxIdx]} py=${expected.data[maxIdx]}")
         check(pass) { "$module/${dir.name}: 偏差 $maxDiff 超过容差" }
+    }
+}
+
+// ---------- P0-3 扩展模块对拍（convolver/multiband/crossfeed/adaptive_loudness/sbr/dynamic_eq/transient） ----------
+// 这些模块行为依赖块长（8 帧步进插值、SBR 检测累积、卷积 FIFO），向量统一带 chunks，
+// Kotlin 按同一分块序列喂入——既对拍数值，也验证跨块流式连续。
+
+private fun testExtModuleGolden(vectorsRoot: File) {
+    println("扩展模块对拍（P0-3）：")
+    val modules = listOf("convolver", "multiband", "crossfeed", "adaptive_loudness",
+        "dynamic_eq", "transient", "sbr")
+    for (module in modules) {
+        val modRoot = File(vectorsRoot, module)
+        if (!modRoot.isDirectory) continue
+        val cases = modRoot.listFiles { f -> f.isDirectory }?.sortedBy { it.name } ?: continue
+        for (dir in cases) runExtCase(module, dir)
+    }
+}
+
+private fun runExtCase(module: String, dir: File) {
+    val specText = File(dir, "spec.json").readText(Charsets.UTF_8)
+    val fs = jsonNumber(specText, "fs")!!.toInt()
+    val channels = jsonNumber(specText, "channels")!!.toInt()
+    val tolerance = jsonNumber(specText, "tolerance") ?: 2e-4
+    val chunks = jsonNumbers(specText, "chunks")!!.map { it.toInt() }
+    val volumes = jsonNumbers(specText, "volumes")
+    val input = readNpy(File(dir, "input.npy"))
+    val expected = readNpy(File(dir, "output.npy"))
+    val nFrames = input.shape[0]
+    check(chunks.sum() == nFrames) { "${dir.name}: chunks 之和 ${chunks.sum()} ≠ 帧数 $nFrames" }
+    val buf = FloatArray(input.data.size) { input.data[it].toFloat() }
+
+    val pm = Regex("\"params\"\\s*:\\s*\\{([^}]*)\\}").find(specText)?.groupValues?.get(1) ?: ""
+    fun p(name: String, def: Double): Double = jsonNumber(pm, name) ?: def
+    fun pb(name: String, def: Boolean): Boolean =
+        Regex("\"$name\"\\s*:\\s*(true|false)").find(pm)?.groupValues?.get(1)?.let { it == "true" } ?: def
+    fun ps(name: String, def: String): String =
+        Regex("\"$name\"\\s*:\\s*\"([^\"]*)\"").find(pm)?.groupValues?.get(1) ?: def
+
+    // 每个用例构造一个"按块处理 + 可选音量"的闭包
+    val process: (FloatArray, Int, Int) -> Unit = when (module) {
+        "convolver" -> {
+            val irFs = jsonNumber(specText, "ir_fs")!!.toInt()
+            val irCh = jsonNumber(specText, "ir_ch")!!.toInt()
+            val ir = readNpy(File(dir, "ir.npy"))
+            val c = com.terminalmusic.player.dsp.Convolver(
+                fs = fs, channels = channels, mix = p("mix", 1.0), gainDb = p("gain_db", 0.0),
+                autoNormalize = pb("auto_normalize", true), blockSize = p("block_size", 1024.0).toInt()
+            )
+            c.loadIr(ir.data, irCh, irFs)
+            ({ b, n, _ -> c.processInPlace(b, n) })
+        }
+        "multiband" -> {
+            val m = com.terminalmusic.player.dsp.MultibandDynamics(
+                fs = fs, channels = channels, preset = ps("preset", "master_hd"),
+                lowHz = p("low_hz", 180.0), highHz = p("high_hz", 3500.0), mix = p("mix", 1.0)
+            )
+            ({ b, n, _ -> m.processInPlace(b, n) })
+        }
+        "crossfeed" -> {
+            val m = com.terminalmusic.player.dsp.Crossfeed(
+                fs = fs, channels = channels, fcutHz = p("fcut_hz", 700.0),
+                feedDb = p("feed_db", 4.5), itdMs = p("itd_ms", 0.25)
+            )
+            ({ b, n, _ -> m.processInPlace(b, n) })
+        }
+        "adaptive_loudness" -> {
+            val m = com.terminalmusic.player.dsp.AdaptiveLoudness(
+                fs = fs, channels = channels, refVolume = p("ref_volume", 0.85),
+                maxBassDb = p("max_bass_db", 7.5), maxTrebleDb = p("max_treble_db", 3.0)
+            )
+            ({ b, n, ci ->
+                volumes?.let { m.setVolume(it[ci]) }
+                m.processInPlace(b, n)
+            })
+        }
+        "dynamic_eq" -> {
+            val m = com.terminalmusic.player.dsp.DynamicEq(
+                fs = fs, channels = channels, deessFreqHz = p("deess_freq_hz", 6500.0),
+                deessThresholdDb = p("deess_threshold_db", -24.0),
+                deessMaxCutDb = p("deess_max_cut_db", 6.0), bassPunchDb = p("bass_punch_db", 0.0)
+            )
+            ({ b, n, _ -> m.processInPlace(b, n) })
+        }
+        "transient" -> {
+            val m = com.terminalmusic.player.dsp.TransientShaper(
+                fs = fs, channels = channels, attackDb = p("attack_db", 1.5), sustainDb = p("sustain_db", 0.0)
+            )
+            ({ b, n, _ -> m.processInPlace(b, n) })
+        }
+        "sbr" -> {
+            val m = com.terminalmusic.player.dsp.SpectralBandReplicator(
+                fs = fs, channels = channels, mix = p("mix", 0.25),
+                autoDetect = pb("auto_detect", true), manualCutoffHz = p("manual_cutoff_hz", 15500.0)
+            )
+            ({ b, n, _ -> m.processInPlace(b, n) })
+        }
+        else -> error("未知扩展模块: $module")
+    }
+
+    var pos = 0
+    for ((ci, take) in chunks.withIndex()) {
+        val sub = FloatArray(take * channels)
+        System.arraycopy(buf, pos * channels, sub, 0, sub.size)
+        process(sub, take, ci)
+        System.arraycopy(sub, 0, buf, pos * channels, sub.size)
+        pos += take
+    }
+
+    var maxDiff = 0.0
+    var maxIdx = -1
+    for (i in buf.indices) {
+        val d = abs(buf[i].toDouble() - expected.data[i])
+        if (d > maxDiff) { maxDiff = d; maxIdx = i }
+    }
+    val pass = maxDiff <= tolerance
+    println(String.format("  %s %-34s 最大偏差=%.2e (容差 %.0e)",
+        if (pass) "✓" else "✗", "$module/${dir.name}", maxDiff, tolerance))
+    if (!pass) {
+        val f = if (maxIdx >= 0) maxIdx / channels else -1
+        println("    首峰 frame=$f kt=${buf[maxIdx]} py=${expected.data[maxIdx]}")
+        check(pass) { "$module/${dir.name}: 偏差 $maxDiff 超过容差 $tolerance" }
     }
 }
 

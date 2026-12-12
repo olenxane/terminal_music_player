@@ -9,8 +9,9 @@ import java.nio.ByteOrder
 /**
  * DSP 效果链处理器 —— 对照 mp/player.py 的 _process_chain 编排语义。
  *
- * 链顺序由配置 chain 列表决定（默认 ["eq","vbe","exciter","widener","loudness","limiter"]），
- * 每级独立开关；loudness 级应用响度/电平匹配增益（块内线性斜坡过渡，
+ * 链顺序由配置 chain 列表决定（默认同 Windows DEFAULT_DSP_CHAIN 13 级：
+ * loudness/eq/convolver/vbe/exciter/sbr/dynamic_eq/transient/multiband/widener/
+ * crossfeed/adaptive_loudness/limiter），每级独立开关；loudness 级应用响度/电平匹配增益（块内线性斜坡过渡，
  * 对照 python _apply_loudness_gain）；limiter 级音量感知（阈值随用户音量缩放，
  * 对照 python 的 volume-aware 逻辑，但实际音量倍乘在链尾 VolumeSoftClipProcessor
  * ——因此这里的音量感知阈值 = base/volume 与 Python 同语义）。
@@ -51,8 +52,14 @@ class ChainAudioProcessor : BaseAudioProcessor() {
         val limiterEnabled: Boolean,
         val limiterThresholdDb: Double,
         val limiterReleaseMs: Double,
-        val loudnessEnabled: Boolean
+        val loudnessEnabled: Boolean,
+        // P0-3：convolver/sbr/dynamic_eq/transient/multiband/crossfeed/adaptive_loudness
+        val ext: ExtFxParams = ExtFxParams()
     )
+
+    /** 卷积器 IR 提供者（由 MusicPlayer 注入，Android 侧读 assets/文件/SAF） */
+    @Volatile
+    var irSource: IrSource? = null
 
     @Volatile
     private var pendingConfig: ChainConfig? = null
@@ -73,6 +80,7 @@ class ChainAudioProcessor : BaseAudioProcessor() {
     @Volatile var exciter: Exciter? = null; private set
     @Volatile var widener: StereoWidener? = null; private set
     @Volatile var limiter: SoftLimiter? = null; private set
+    @Volatile var ext: ExtFxModules? = null; private set
 
     @Volatile
     private var config: ChainConfig? = null
@@ -132,6 +140,14 @@ class ChainAudioProcessor : BaseAudioProcessor() {
             fs = fs, channels = ch,
             thresholdDb = cfg.limiterThresholdDb, releaseMs = cfg.limiterReleaseMs
         ).also { it.enabled = cfg.limiterEnabled } else null
+        // 扩展模块：IR 读盘/解析/重采样/分段 FFT 可能较慢，随配置热重载在调用线程（主线程之外
+        // 的配置应用点）构建；构建失败的单个模块返回 null 即旁路，不影响其它级
+        ext = try {
+            ExtFxModules(cfg.ext, cfg.chain, fs, ch, irSource)
+        } catch (e: Exception) {
+            reportStageError("ext-build", e)
+            null
+        }
     }
 
     override fun onConfigure(
@@ -180,6 +196,10 @@ class ChainAudioProcessor : BaseAudioProcessor() {
                         "vbe" -> vbe?.takeIf { it.enabled }?.processInPlace(floatBuf, frames)
                         "exciter" -> exciter?.takeIf { it.enabled }?.processInPlace(floatBuf, frames)
                         "widener" -> widener?.takeIf { it.enabled }?.processInPlace(floatBuf, frames)
+                        "convolver", "sbr", "dynamic_eq", "transient", "multiband",
+                        "crossfeed", "adaptive_loudness" ->
+                            // 等响度补偿按用户音量联动（对照 python set_volume(self.volume)）
+                            ext?.process(name, floatBuf, frames, userVolume.toDouble())
                         "loudness" -> applyLoudnessGain(floatBuf, frames)
                         "limiter" -> limiter?.takeIf { it.enabled }?.let { lim ->
                             // 音量感知限幅（对照 python：仅在音量 > 1.0 时下压阈值保天花板；
@@ -243,6 +263,7 @@ class ChainAudioProcessor : BaseAudioProcessor() {
         exciter?.reset()
         widener?.reset()
         limiter?.reset()
+        ext?.reset()
         currentGain = loudnessGainLinear
     }
 }

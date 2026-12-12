@@ -100,7 +100,7 @@ if errorlevel 1 goto :err
 
 echo [4/7] kotlinc sources...
 dir /s /b "%S%\src\*.kt" > "%OUT%\sources-kt.txt"
-call "%KOTLINC%" -classpath "%AJAR%;%OUT%\obj;%KSTDLIB%;%LIBJARS%" -d "%OUT%\kt" -jvm-target 11 -nowarn "@%OUT%\sources-kt.txt"
+call "%KOTLINC%" -J-Xmx3g -classpath "%AJAR%;%OUT%\obj;%KSTDLIB%;%LIBJARS%" -d "%OUT%\kt" -jvm-target 11 -nowarn "@%OUT%\sources-kt.txt"
 if errorlevel 1 goto :err
 
 echo [5/7] d8 to DEX...

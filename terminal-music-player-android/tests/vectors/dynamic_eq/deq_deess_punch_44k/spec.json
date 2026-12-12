@@ -1,0 +1,17 @@
+{
+ "fs": 44100,
+ "channels": 2,
+ "n_frames": 8192,
+ "tolerance": 0.0002,
+ "chunks": [
+  1003,
+  2999,
+  4190
+ ],
+ "params": {
+  "deess_freq_hz": 6500.0,
+  "deess_threshold_db": -24.0,
+  "deess_max_cut_db": 6.0,
+  "bass_punch_db": 3.0
+ }
+}

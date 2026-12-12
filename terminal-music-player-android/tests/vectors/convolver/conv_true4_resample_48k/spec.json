@@ -1,0 +1,19 @@
+{
+ "fs": 48000,
+ "channels": 2,
+ "n_frames": 8192,
+ "tolerance": 0.0002,
+ "chunks": [
+  1000,
+  3000,
+  4192
+ ],
+ "ir_fs": 44100,
+ "ir_ch": 4,
+ "params": {
+  "mix": 0.7,
+  "gain_db": -3.0,
+  "auto_normalize": true,
+  "block_size": 512
+ }
+}

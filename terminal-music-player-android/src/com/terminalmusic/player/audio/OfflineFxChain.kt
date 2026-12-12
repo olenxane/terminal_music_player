@@ -2,6 +2,9 @@ package com.terminalmusic.player.audio
 
 import com.terminalmusic.player.dsp.Equalizer
 import com.terminalmusic.player.dsp.Exciter
+import com.terminalmusic.player.dsp.ExtFxModules
+import com.terminalmusic.player.dsp.ExtFxParams
+import com.terminalmusic.player.dsp.IrSource
 import com.terminalmusic.player.dsp.SoftLimiter
 import com.terminalmusic.player.dsp.StereoWidener
 import com.terminalmusic.player.dsp.VirtualBassEnhancer
@@ -16,17 +19,20 @@ import com.terminalmusic.player.model.AppConfig
  * 已知源率，由 LoudnessMeasurement 驱动方传入）。
  *
  * 不含响度补偿本身（与 python 一致：湿路测的是"过效果链"的信号）。
+ * 扩展模块（P0-3）经与播放链同一个 [ExtFxModules] 构建，保证干湿口径等于实听。
  */
 class OfflineFxChain private constructor(
     private val cfg: AppConfig,
     private val fs: Int,
-    private val channels: Int
+    private val channels: Int,
+    irSource: IrSource?
 ) {
     private val eq: Equalizer?
     private val vbe: VirtualBassEnhancer?
     private val exciter: Exciter?
     private val widener: StereoWidener?
     private val limiter: SoftLimiter?
+    private val ext: ExtFxModules
 
     init {
         val chain = cfg.dspChain
@@ -56,6 +62,7 @@ class OfflineFxChain private constructor(
             thresholdDb = cfg.limiterThresholdDb.toDouble(),
             releaseMs = cfg.limiterReleaseMs.toDouble()
         ) else null
+        ext = ExtFxModules(ExtFxParams.from(cfg), chain, fs, channels, irSource)
     }
 
     /** 按配置链顺序处理（对照 python fx_process 闭包内的顺序执行） */
@@ -66,6 +73,10 @@ class OfflineFxChain private constructor(
                 "vbe" -> vbe?.processInPlace(buf, frames)
                 "exciter" -> exciter?.processInPlace(buf, frames)
                 "widener" -> widener?.processInPlace(buf, frames)
+                // 等响度补偿的音量：对照 python _make_offline_fx，离线链用当前用户音量
+                "convolver", "sbr", "dynamic_eq", "transient", "multiband",
+                "crossfeed", "adaptive_loudness" ->
+                    ext.process(name, buf, frames, cfg.volume.toDouble())
                 "limiter" -> limiter?.processInPlace(buf, frames)
                 // loudness 不参与湿路测量（对照 python）
             }
@@ -74,14 +85,27 @@ class OfflineFxChain private constructor(
 
     companion object {
         /** 按文件实际采样率构建离线副本；无启用效果模块时返回 null */
-        fun create(cfg: AppConfig, fs: Int, channels: Int): OfflineFxChain? {
+        fun create(cfg: AppConfig, fs: Int, channels: Int, irSource: IrSource? = null): OfflineFxChain? {
             val chain = cfg.dspChain
             val any = ("eq" in chain && cfg.eqEnabled) ||
                 ("vbe" in chain && cfg.vbeEnabled) ||
                 ("exciter" in chain && cfg.exciterEnabled) ||
                 ("widener" in chain && cfg.widenerEnabled) ||
-                ("limiter" in chain && cfg.limiterEnabled)
-            return if (any) OfflineFxChain(cfg, fs, channels) else null
+                ("limiter" in chain && cfg.limiterEnabled) ||
+                anyExtEnabled(cfg)
+            return if (any) OfflineFxChain(cfg, fs, channels, irSource) else null
+        }
+
+        /** 扩展模块是否有任一在链中且启用（卷积器还需配置了 IR 路径，对照 python 构造条件） */
+        fun anyExtEnabled(cfg: AppConfig): Boolean {
+            val chain = cfg.dspChain
+            return ("convolver" in chain && cfg.convolverEnabled && cfg.convolverIrPath.isNotBlank()) ||
+                ("sbr" in chain && cfg.sbrEnabled) ||
+                ("dynamic_eq" in chain && cfg.dynEqEnabled) ||
+                ("transient" in chain && cfg.transientEnabled) ||
+                ("multiband" in chain && cfg.multibandEnabled) ||
+                ("crossfeed" in chain && cfg.crossfeedEnabled) ||
+                ("adaptive_loudness" in chain && cfg.adaptiveEnabled)
         }
     }
 }
