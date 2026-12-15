@@ -12,13 +12,21 @@ import time
 from rich.console import Console
 from rich.live import Live
 
-from .config import load_config, reload_config, ConfigError
+from .config import load_config, reload_config, build_config_from_raw, ConfigError
+from .device_profiles import (
+    DeviceProfileStore,
+    extract_audio_profile,
+    merge_profile_into_raw,
+    normalize_device_key,
+    query_default_output_device_name,
+)
 from .player import Player, PlayState, EqSpec
 from .playlist import Playlist
 from .spectrum import SpectrumAnalyzer
-from .lyrics import load_lyrics
+from .lyrics import load_lyrics, LyricsData
 from .metadata import read_metadata
 from . import ui
+from . import notice
 from . import online_ui
 from .keyinput import KeyReader
 from .setup_wizard import ensure_music_dirs
@@ -153,11 +161,11 @@ class App:
         self._selector_search_pending = False
         self._selector_search_reset = False
         self._selector_last_input = 0.0
-        stats_path = os.path.join(os.path.dirname(self.cfg.path), "stats.json")
+        stats_path = os.path.join(self._config_storage_dir(), "stats.json")
         self.stats = StatsTracker(stats_path)
         self._stats_flush_timer = 0.0
         # 在线音乐
-        online_cfg_dir = os.path.join(os.path.dirname(self.cfg.path), "online_data")
+        online_cfg_dir = os.path.join(self._config_storage_dir(), "online_data")
         self._online_data_dir = online_cfg_dir
         self.online_mgr = OnlineMusicManager(
             online_cfg_dir,
@@ -199,6 +207,15 @@ class App:
 
         # 卡死诊断看门狗心跳（run() 每帧刷新；超时即转储全线程栈到 log/）
         self._heartbeat = time.monotonic()
+        # 输出设备自动切换与「配置隔离」管理器
+        cfg_dir = self._config_storage_dir()
+        self.device_profiles = DeviceProfileStore(
+            os.path.join(cfg_dir, "device_profiles.json")
+        )
+        self._active_output_device = query_default_output_device_name()
+        self._last_device_poll = 0.0
+        if self.cfg.dsp.output.profile_isolation and self._active_output_device:
+            self._apply_isolated_profile_for_device(self._active_output_device, reopen=False)
         # B站平台状态
         self._online_song_list_title = "歌曲列表"
         self._bili_home_page = 1
@@ -221,6 +238,16 @@ class App:
             self._load_current_track()
 
     # ---------------- 加载/切歌 ----------------
+    def _config_storage_dir(self) -> str:
+        """应用数据文件目录：始终跟随主 config.yaml，而不是 config_groups/ 子目录。
+
+        配置组文件只保存音质/界面配置本体；stats、loudness_cache、online_data、
+        device_profiles、log、bilicookies 等运行数据仍必须留在项目根目录，
+        否则切换配置组会意外切换收听统计和缓存命名空间。
+        """
+        root = getattr(self.cfg, "root_path", "") or self.cfg.path
+        return os.path.dirname(os.path.abspath(root)) or "."
+
     def _record_stats_if_played(self):
         """当前歌曲实际收听超过30秒 → 记录播放明细 + 累加歌曲总时长"""
         if self.current_track is None or self.player.listened_sec < 30:
@@ -236,7 +263,7 @@ class App:
     def _make_loudness_cache(self):
         """响度结果缓存（config 同目录 loudness_cache.json）。"""
         from .loudness_cache import LoudnessCache
-        cache_dir = os.path.dirname(os.path.abspath(self.cfg.path)) or "."
+        cache_dir = self._config_storage_dir()
         return LoudnessCache(
             os.path.join(cache_dir, "loudness_cache.json"),
             write_enabled=bool(self.cfg.dsp.loudness.cache))
@@ -546,11 +573,50 @@ class App:
             return None
         return path, None
 
+    def _read_metadata_fallback(self, path: str):
+        """无缝边界展示层：元数据读取失败时用文件名兜底（文件名摘要也在文件名兜底）。
+
+        read_metadata 内部已有异常兜底，这层防御未来回归与解压等额外异常：
+        展示信息再坏也不应触发播放重载。
+        """
+        try:
+            return read_metadata(path)
+        except Exception as exc:
+            log_warning(f"无缝换曲读取元数据失败: {os.path.basename(path)} {exc}")
+            from .metadata import TrackInfo
+            return TrackInfo(
+                path=path,
+                title=os.path.splitext(os.path.basename(path))[0],
+                artist="神秘艺术家", album="神秘专辑",
+                duration_sec=0.0,
+                filetype=os.path.splitext(path)[1].lower().lstrip("."),
+            )
+
+    def _load_lyrics_fallback(self, path: str):
+        """无缝边界展示层：歌词读取失败按无歌词处理（不再向上传播，这里只是兜底）"""
+        try:
+            return load_lyrics(
+                path,
+                lyrics_dir=self.cfg.lyrics.lyrics_dir,
+                fuzzy_match=self.cfg.lyrics.fuzzy_match,
+                fuzzy_threshold=self.cfg.lyrics.fuzzy_threshold,
+            )
+        except Exception as exc:
+            log_warning(f"无缝换曲读取歌词失败: {os.path.basename(path)} {exc}")
+            return LyricsData(lines=[], source_path=None, match_type="none")
+
     def _on_gapless_boundary(self, preloaded_path, prev_path,
                              prev_listened_sec, prev_duration_sec, gen):
         """gapless 无缝换曲边界回调"""
         try:
-            if gen != getattr(self.player, "_playback_generation", gen):
+            cur_gen = getattr(self.player, "_playback_generation", gen)
+            # 诊断日志：切歌失同步排查（确认根因后移除）
+            log_warning(f"[diag] 边界簿记入口 gen={gen} 当前gen={cur_gen} "
+                        f"preloaded={preloaded_path!r} "
+                        f"playlist.current={self.playlist.current!r} "
+                        f"has_queue={self.playlist.has_queue()}")
+            if gen != cur_gen:
+                log_warning(f"[diag] 边界簿记被代数检查丢弃 gen={gen} 当前gen={cur_gen}")
                 return  # 用户已手动切曲：自动簿记作废，防 playlist 双重前进
             if prev_listened_sec >= 30 and self.current_track is not None:
                 platform = ("local" if self._online_current is None
@@ -580,14 +646,13 @@ class App:
                     self._load_current_track()
                     self.player.play()
                     return
-            self.current_track = read_metadata(preloaded_path)
-            self.lyrics_data = load_lyrics(
-                preloaded_path,
-                lyrics_dir=self.cfg.lyrics.lyrics_dir,
-                fuzzy_match=self.cfg.lyrics.fuzzy_match,
-                fuzzy_threshold=self.cfg.lyrics.fuzzy_threshold,
-            )
-            self._push_track()
+            self.current_track = self._read_metadata_fallback(preloaded_path)
+            self.lyrics_data = self._load_lyrics_fallback(preloaded_path)
+            try:
+                self._push_track()
+            except Exception as exc:
+                # 快照推送失败只影响壁纸/镜像显示，不值得动播放流
+                log_warning(f"无缝换曲界面快照推送失败: {exc}")
             # 统一预处理管线：无缝换曲后深度前瞻新的后续曲目
             self._preprocess_ahead()
         except Exception:
@@ -706,6 +771,76 @@ class App:
         new_mode = self.cfg.playback.playlist_mode
         if new_mode != self.playlist.mode:
             self.playlist.set_mode(new_mode)
+        # 若开启配置隔离，同步刷新当前设备的隔离快照
+        if self.cfg.dsp.output.profile_isolation and self._active_output_device:
+            snap = extract_audio_profile(self.cfg.raw, volume=self.player.volume)
+            self.device_profiles.set_profile(self._active_output_device, snap, persist=True)
+
+    def _apply_isolated_profile_for_device(self, device_name: str, reopen: bool = False):
+        """在配置隔离开启时，为指定输出设备加载并热应用独立配置快照。"""
+        if not device_name:
+            return
+        profile, is_new, matched_autoeq = self.device_profiles.resolve_or_create_profile(
+            device_name,
+            self.cfg.raw,
+            volume=self.player.volume,
+            auto_match_autoeq=True,
+        )
+        merged_raw = merge_profile_into_raw(self.cfg.raw, profile)
+        try:
+            new_cfg = build_config_from_raw(merged_raw, self.cfg.path)
+        except ConfigError as e:
+            log_warning(f"切换设备配置失败 ({device_name}): {e}")
+            return
+        # build_config_from_raw 是裸解析入口；配置组元数据必须从当前会话继承，
+        # 否则后续 r 热重载会丢失主 config.yaml 指针、运行数据目录也会错进 config_groups/
+        new_cfg.config_group = getattr(self.cfg, "config_group", "custom")
+        new_cfg.root_path = getattr(self.cfg, "root_path", "") or self.cfg.path
+        keep_theme = self.cfg.theme.key
+        self.cfg = new_cfg
+        if keep_theme in self.cfg.all_themes:
+            self.cfg.theme = self.cfg.all_themes[keep_theme]
+        bands, qs, spec = self._eq_params()
+        self.player.apply_dsp_config(
+            self.cfg.dsp,
+            eq_bands=bands,
+            q_values=qs,
+            eq_spec=spec,
+        )
+        if "volume" in profile and profile["volume"] is not None:
+            self.player.set_volume(float(profile["volume"]))
+        if reopen:
+            self.player.reopen_output_stream()
+        if is_new and matched_autoeq:
+            log_warning(f"输出设备已切换至「{device_name}」，自动匹配 AutoEq 预设: {matched_autoeq}")
+
+    def _poll_output_device(self):
+        """周期性检测系统默认输出设备变更，按配置自动切换输出流与隔离配置。"""
+        out_cfg = self.cfg.dsp.output
+        if not (out_cfg.auto_switch_device or out_cfg.profile_isolation):
+            return
+        # 若用户手动锁定了指定输出设备名，不跟随系统默认设备切换
+        if (out_cfg.device or "").strip():
+            return
+        now = time.monotonic()
+        if now - self._last_device_poll < 1.5:
+            return
+        self._last_device_poll = now
+        cur_dev = query_default_output_device_name()
+        if not cur_dev:
+            return
+        if normalize_device_key(cur_dev) == normalize_device_key(self._active_output_device):
+            return
+        old_dev = self._active_output_device
+        # 切换前先保存旧设备的独立配置快照
+        if out_cfg.profile_isolation and old_dev:
+            snap = extract_audio_profile(self.cfg.raw, volume=self.player.volume)
+            self.device_profiles.set_profile(old_dev, snap, persist=True)
+        self._active_output_device = cur_dev
+        if out_cfg.profile_isolation:
+            self._apply_isolated_profile_for_device(cur_dev, reopen=out_cfg.auto_switch_device)
+        elif out_cfg.auto_switch_device:
+            self.player.reopen_output_stream()
 
     def rerun_dir_setup(self):
         self._pending_dir_setup = True
@@ -1118,7 +1253,7 @@ class App:
                 self._online_sub_items = []
             self._online_loading = False
         elif idx == 5:  # 导入Cookie（bilicookies.txt，备用登录通道）
-            path = os.path.join(os.path.dirname(self.cfg.path), "bilicookies.txt")
+            path = os.path.join(self._config_storage_dir(), "bilicookies.txt")
             try:
                 ok, msg = self.online_mgr.import_bili_cookies(path)
             except Exception as e:
@@ -1631,27 +1766,16 @@ class App:
         return online_ui.build_online_loading_ui(cfg)
 
     # ---------------- 在线歌曲下载 ----------------
-    def _set_status(self, msg: str):
-        """主界面状态行（下载进度/结果），显示数秒后自动消失"""
-        self._status_msg = msg
-        self._status_time = time.time()
-
-    def _current_status(self) -> str:
-        msg = getattr(self, "_status_msg", "")
-        if not msg or time.time() - getattr(self, "_status_time", 0.0) > 5.0:
-            return ""
-        return msg
-
     def _download_current_online(self):
         """下载当前播放的在线歌曲到配置目录（后台线程，不阻塞 UI）"""
         track = self._online_current
         if track is None:
             return
         if getattr(self, "_download_running", False):
-            self._set_status("⬇ 已有下载任务进行中，请稍候")
+            notice.info("⬇ 已有下载任务进行中，请稍候")
             return
         self._download_running = True
-        self._set_status(f"⬇ 开始下载: {track.title}")
+        notice.info(f"⬇ 开始下载: {track.title}")
         import threading
         threading.Thread(target=self._download_worker, args=(track,),
                          daemon=True).start()
@@ -1661,12 +1785,12 @@ class App:
             path, note = self._download_online_track(track)
             if path:
                 suffix = f"（{note}）" if note else ""
-                self._set_status(f"✓ 已下载: {os.path.basename(path)}{suffix}")
+                notice.info(f"✓ 已下载: {os.path.basename(path)}{suffix}")
             else:
-                self._set_status(f"✗ 下载失败: {track.title}")
+                notice.error(f"✗ 下载失败: {track.title}")
         except Exception as e:
             log_warning(f"在线歌曲下载异常: {type(e).__name__} {str(e)[:120]}")
-            self._set_status(f"✗ 下载失败: {track.title}")
+            notice.error(f"✗ 下载失败: {track.title}")
         finally:
             self._download_running = False
 
@@ -1686,7 +1810,7 @@ class App:
         dl_dir = (self.cfg.online_music.download_dir or "").strip()
         if dl_dir and not os.path.isabs(dl_dir):
             # 相对路径以程序目录（config.yaml 所在目录）为基准
-            out_dir = os.path.join(os.path.dirname(os.path.abspath(self.cfg.path)), dl_dir)
+            out_dir = os.path.join(self._config_storage_dir(), dl_dir)
         elif dl_dir:
             out_dir = dl_dir
         else:
@@ -1787,7 +1911,7 @@ class App:
         一目了然）。阈值 8 秒远大于正常帧耗时；同一卡死事件每 60 秒至多转储
         一次，避免刷盘。
         """
-        log_dir = os.path.join(os.path.dirname(self.cfg.path), "log")
+        log_dir = os.path.join(self._config_storage_dir(), "log")
         last_dump = 0.0
         while True:
             time.sleep(2.0)
@@ -1840,10 +1964,10 @@ class App:
             self.toggle_spectrum()
         elif key == kb.exciter:
             on = self.player.toggle_exciter()
-            self._set_status(f"♪ 激励器: {'开' if on else '关'}")
+            notice.info(f"♪ 激励器: {'开' if on else '关'}")
         elif key == kb.widener:
             on = self.player.toggle_widener()
-            self._set_status(f"♪ 声场展宽: {'开' if on else '关'}")
+            notice.info(f"♪ 声场展宽: {'开' if on else '关'}")
         elif key == kb.theme:
             self.cycle_theme()
         elif key == kb.mode:
@@ -2000,6 +2124,8 @@ class App:
 
                     # 托盘发来的播放控制命令（托盘线程只入队，这里主线程执行）
                     self._drain_tray_commands()
+                    # 输出设备热插拔检测与配置隔离切换
+                    self._poll_output_device()
 
                     if self._pending_dir_setup:
                         self._pending_dir_setup = False
@@ -2040,7 +2166,6 @@ class App:
                             self.cfg, self.current_track, self.player, levels,
                             self.lyrics_data, self.playlist, self._spectrum_on,
                             width=ui_width,
-                            status=self._current_status(),
                         )
                     live.update(renderable, refresh=True)
                     self._bridge_tick(levels)

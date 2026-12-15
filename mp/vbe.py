@@ -127,15 +127,16 @@ class VirtualBassEnhancer:
             # 调制系数留 35% 地板：安静低音仍有基础增强
             mod_gain = 0.35 + 0.65 * mod
 
-            # ---- 奇次谐波路径：对称软饱和（原 v1）----
-            b = np.clip(bass, -1.0, 1.0)
+            # ---- 奇次谐波路径：tanh 软饱和替代硬削，避免前级大低频时产生硬削波失真 ----
+            b = np.tanh(bass)
             harm_odd = -(b ** 3) / 3.0
             harm_odd, self._zi_bpf[ch] = lfilter(self._b_bpf, self._a_bpf,
                                                  harm_odd, zi=self._zi_bpf[ch])
 
-            # ---- 偶次谐波路径：全波整流 → 带通 60-240Hz ----
+            # ---- 偶次谐波路径：平滑平方多项式替代全波整流，大幅降低高阶混叠谐波 ----
+            harm_even_raw = b * b
             harm_even, self._zi_ev[ch] = lfilter(self._b_ev, self._a_ev,
-                                                 rect, zi=self._zi_ev[ch])
+                                                 harm_even_raw, zi=self._zi_ev[ch])
 
             # ---- 混合：先对原信号挖槽（cut），再加调制后的谐波（boost）----
             damped, self._zi_dip[ch] = lfilter(self._b_dip, self._a_dip, x,

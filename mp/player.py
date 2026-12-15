@@ -149,6 +149,36 @@ try:
 except ImportError:
     _HAS_ADAPTIVE_LOUDNESS = False
 
+try:
+    from .convolver import Convolver
+    _HAS_CONVOLVER = True
+except ImportError:
+    _HAS_CONVOLVER = False
+
+try:
+    from .multiband import MultibandDynamics
+    _HAS_MULTIBAND = True
+except ImportError:
+    _HAS_MULTIBAND = False
+
+try:
+    from .dynamic_eq import DynamicEQ
+    _HAS_DYNAMIC_EQ = True
+except ImportError:
+    _HAS_DYNAMIC_EQ = False
+
+try:
+    from .transient_shaper import TransientShaper
+    _HAS_TRANSIENT = True
+except ImportError:
+    _HAS_TRANSIENT = False
+
+try:
+    from .sbr import SpectralBandReplicator
+    _HAS_SBR = True
+except ImportError:
+    _HAS_SBR = False
+
 
 class PlayState(Enum):
     STOPPED = "stopped"
@@ -158,30 +188,26 @@ class PlayState(Enum):
 _DEFAULT_CLIP_KNEE = float(10 ** (-0.5 / 20.0))
 
 
-def _soft_clip_inplace(out: np.ndarray, knee: float = _DEFAULT_CLIP_KNEE) -> None:
+def _soft_clip_inplace(out: np.ndarray, knee: float = _DEFAULT_CLIP_KNEE) -> int:
     """软削波（就地）：|x| ≤ knee 逐样本不变，之上指数渐近饱和趋近 ±1。
 
-    传递函数（x > knee）：y = 1 − (1−knee)·e^(−(x−knee)/(1−knee))，
-    x=knee 处函数值与一阶导数都与直通段连续（C¹ 平滑），x→∞ 渐近 ±1
-    而永不达到——无硬平台、无折线转折。替代 np.clip 硬削：硬削在饱和点
-    折线转折、产生大量奇次谐波，是所有数字削波中可闻度最高的一种。
-    knee 取限幅器天花板时，限幅器输出的任何峰值都在直通区内，本级
-    对正常播放数学上零参与；仅音量 >1.0 或限幅关闭时的越限信号进入
-    饱和段。未越限时一次全块比较即返回。
+    返回进入饱和段的样本数，用于输出保护统计；未越限时一次全块比较即返回。
     """
     knee = float(np.clip(knee, 0.5, 0.999))
     mx = float(np.max(np.abs(out))) if out.size else 0.0
     if mx <= knee:
-        return
+        return 0
     a = np.abs(out)
     over = a > knee
-    if not over.any():
-        return
+    count = int(np.count_nonzero(over))
+    if count == 0:
+        return 0
     x = out[over]
     ax = a[over]
     span = 1.0 - knee
     sat = 1.0 - span * np.exp(-(ax - knee) / span)
     out[over] = np.sign(x) * sat
+    return count
 
 
 class _RingBuffer:
@@ -300,7 +326,12 @@ class Player:
         self.vbe_enabled = bool(dsp_config and dsp_config.vbe.enabled)
         self.limiter_enabled = bool(dsp_config and dsp_config.limiter.enabled)
         self.exciter_enabled = bool(dsp_config and dsp_config.exciter.enabled)
+        self.multiband_enabled = bool(dsp_config and getattr(dsp_config, "multiband", None) and dsp_config.multiband.enabled)
+        self.sbr_enabled = bool(dsp_config and getattr(dsp_config, "sbr", None) and dsp_config.sbr.enabled)
+        self.dynamic_eq_enabled = bool(dsp_config and getattr(dsp_config, "dynamic_eq", None) and dsp_config.dynamic_eq.enabled)
+        self.transient_enabled = bool(dsp_config and getattr(dsp_config, "transient", None) and dsp_config.transient.enabled)
         self.widener_enabled = bool(dsp_config and dsp_config.widener.enabled)
+        self.convolver_enabled = bool(dsp_config and getattr(dsp_config, "convolver", None) and dsp_config.convolver.enabled)
         self.crossfeed_enabled = bool(dsp_config and getattr(dsp_config, "crossfeed", None) and dsp_config.crossfeed.enabled)
         self.adaptive_loudness_enabled = bool(
             dsp_config and getattr(dsp_config, "adaptive_loudness", None) and dsp_config.adaptive_loudness.enabled
@@ -336,13 +367,20 @@ class Player:
         self.on_track_boundary = on_track_boundary
         # 响度结果缓存：同文件再次播放增益即时生效（消除起播延迟）
         self.loudness_cache = loudness_cache
+        self._content_features_cache: dict = {}  # path -> AudioContentFeatures
+        self._last_auto_tune_summary: str = ""
 
         self.state = PlayState.STOPPED
         self.equalizer: Optional[Equalizer] = None
         self.vbe = None
         self.limiter = None
         self.exciter = None
+        self.multiband = None
+        self.sbr = None
+        self.dynamic_eq = None
+        self.transient = None
         self.widener = None
+        self.convolver = None
         self.crossfeed = None
         self.adaptive_loudness = None
         self._file: Optional[FFmpegAudioFile] = None
@@ -388,6 +426,8 @@ class Player:
         self._decode_done = False
         self.underruns = 0
         self._dsp_process_errors = 0  # DSP 单级处理失败计数（跳过该级直通）
+        self._dsp_stats = {}          # chain 各级能量/峰值统计（按当前播放段累计）
+        self.softclip_samples = 0     # 链尾软削波保护实际介入样本数
         # 播放会话代数：stop()/load() 递增；跨界回调 spawn 时捕获，
         # app 端校验失配则放弃簿记（防手动切曲与自动换曲双路径竞态）
         self._playback_generation = 0
@@ -657,7 +697,12 @@ class Player:
         self.vbe = None
         self.limiter = None
         self.exciter = None
+        self.multiband = None
+        self.sbr = None
+        self.dynamic_eq = None
+        self.transient = None
         self.widener = None
+        self.convolver = None
         self.crossfeed = None
         self.adaptive_loudness = None
         self._update_clip_knee()
@@ -686,9 +731,56 @@ class Player:
                 self.exciter = Exciter(
                     fs=self._samplerate, channels=self._channels,
                     freq_hz=cfg.exciter.freq_hz, mix=cfg.exciter.mix,
+                    drive=getattr(cfg.exciter, "drive", 2.0),
                 )
             except Exception:
                 self.exciter = None
+        if self.multiband_enabled and _HAS_MULTIBAND:
+            try:
+                mb_cfg = cfg.multiband
+                self.multiband = MultibandDynamics(
+                    fs=self._samplerate, channels=self._channels,
+                    preset=mb_cfg.preset,
+                    low_hz=mb_cfg.low_hz,
+                    high_hz=mb_cfg.high_hz,
+                    mix=mb_cfg.mix,
+                )
+            except Exception:
+                self.multiband = None
+        if self.sbr_enabled and _HAS_SBR:
+            try:
+                sbr_cfg = cfg.sbr
+                self.sbr = SpectralBandReplicator(
+                    fs=self._samplerate, channels=self._channels,
+                    mix=sbr_cfg.mix,
+                    auto_detect=sbr_cfg.auto_detect,
+                    manual_cutoff_hz=sbr_cfg.manual_cutoff_hz,
+                )
+            except Exception:
+                self.sbr = None
+        if self.dynamic_eq_enabled and _HAS_DYNAMIC_EQ:
+            try:
+                deq_cfg = cfg.dynamic_eq
+                self.dynamic_eq = DynamicEQ(
+                    fs=self._samplerate, channels=self._channels,
+                    deess_freq_hz=deq_cfg.deess_freq_hz,
+                    deess_threshold_db=deq_cfg.deess_threshold_db,
+                    deess_max_cut_db=deq_cfg.deess_max_cut_db,
+                    bass_punch_db=deq_cfg.bass_punch_db,
+                    deess_ratio_threshold_db=getattr(deq_cfg, "deess_ratio_threshold_db", 0.0),
+                )
+            except Exception:
+                self.dynamic_eq = None
+        if self.transient_enabled and _HAS_TRANSIENT:
+            try:
+                trn_cfg = cfg.transient
+                self.transient = TransientShaper(
+                    fs=self._samplerate, channels=self._channels,
+                    attack_db=trn_cfg.attack_db,
+                    sustain_db=trn_cfg.sustain_db,
+                )
+            except Exception:
+                self.transient = None
         if self.widener_enabled and _HAS_WIDENER:
             try:
                 self.widener = StereoWidener(
@@ -696,9 +788,25 @@ class Player:
                     width=cfg.widener.width,
                     hp_freq_hz=cfg.widener.hp_freq_hz,
                     room_mix=cfg.widener.room_mix,
+                    room_predelay_ms=getattr(cfg.widener, "room_predelay_ms", 18.0),
+                    room_decay=getattr(cfg.widener, "room_decay", 0.45),
+                    room_damping=getattr(cfg.widener, "room_damping", 0.5),
                 )
             except Exception:
                 self.widener = None
+        if self.convolver_enabled and _HAS_CONVOLVER:
+            try:
+                cv_cfg = cfg.convolver
+                self.convolver = Convolver(
+                    fs=self._samplerate, channels=self._channels,
+                    ir_path=cv_cfg.ir_path,
+                    mix=cv_cfg.mix,
+                    gain_db=cv_cfg.gain_db,
+                    auto_normalize=cv_cfg.auto_normalize,
+                    block_size=cv_cfg.block_size,
+                )
+            except Exception:
+                self.convolver = None
         if self.crossfeed_enabled and _HAS_CROSSFEED:
             try:
                 cf_cfg = cfg.crossfeed
@@ -731,7 +839,12 @@ class Player:
         self.vbe_enabled = bool(dsp_config.vbe.enabled)
         self.limiter_enabled = bool(dsp_config.limiter.enabled)
         self.exciter_enabled = bool(dsp_config.exciter.enabled)
+        self.multiband_enabled = bool(getattr(dsp_config, "multiband", None) and dsp_config.multiband.enabled)
+        self.sbr_enabled = bool(getattr(dsp_config, "sbr", None) and dsp_config.sbr.enabled)
+        self.dynamic_eq_enabled = bool(getattr(dsp_config, "dynamic_eq", None) and dsp_config.dynamic_eq.enabled)
+        self.transient_enabled = bool(getattr(dsp_config, "transient", None) and dsp_config.transient.enabled)
         self.widener_enabled = bool(dsp_config.widener.enabled)
+        self.convolver_enabled = bool(getattr(dsp_config, "convolver", None) and dsp_config.convolver.enabled)
         self.crossfeed_enabled = bool(getattr(dsp_config, "crossfeed", None) and dsp_config.crossfeed.enabled)
         self.adaptive_loudness_enabled = bool(
             getattr(dsp_config, "adaptive_loudness", None) and dsp_config.adaptive_loudness.enabled
@@ -775,9 +888,33 @@ class Player:
         parts = [",".join(d.chain) if d else ""]
         if d:
             parts.append(f"vbe={int(d.vbe.enabled)}:{d.vbe.gain_db}")
-            parts.append(f"exc={int(d.exciter.enabled)}:{d.exciter.freq_hz}:{d.exciter.mix}")
+            parts.append(f"exc={int(d.exciter.enabled)}:{d.exciter.freq_hz}:{d.exciter.mix}:"
+                         f"{getattr(d.exciter, 'drive', 2.0)}")
+            mb = getattr(d, "multiband", None)
+            if mb is not None:
+                parts.append(f"mb={int(mb.enabled)}:{mb.preset}:{mb.low_hz}:{mb.high_hz}:{mb.mix}")
+            sbr_c = getattr(d, "sbr", None)
+            if sbr_c is not None:
+                parts.append(f"sbr={int(sbr_c.enabled)}:{sbr_c.mix}:{int(sbr_c.auto_detect)}:{sbr_c.manual_cutoff_hz}")
+            deq_c = getattr(d, "dynamic_eq", None)
+            if deq_c is not None:
+                parts.append(f"deq={int(deq_c.enabled)}:{deq_c.deess_freq_hz}:{deq_c.deess_threshold_db}:"
+                             f"{deq_c.deess_max_cut_db}:{deq_c.bass_punch_db}:"
+                             f"{getattr(deq_c, 'deess_ratio_threshold_db', 0.0)}")
+            trn_c = getattr(d, "transient", None)
+            if trn_c is not None:
+                parts.append(f"trn={int(trn_c.enabled)}:{trn_c.attack_db}:{trn_c.sustain_db}")
             parts.append(f"wid={int(d.widener.enabled)}:"
                          f"{d.widener.width}:{d.widener.hp_freq_hz}:{d.widener.room_mix}")
+            cv = getattr(d, "convolver", None)
+            if cv is not None:
+                parts.append(f"cv={int(cv.enabled)}:{cv.ir_path}:{cv.mix}:{cv.gain_db}:{int(cv.auto_normalize)}")
+            cf = getattr(d, "crossfeed", None)
+            if cf is not None:
+                parts.append(f"cf={int(cf.enabled)}:{cf.fcut_hz}:{cf.feed_db}:{cf.itd_ms}")
+            al = getattr(d, "adaptive_loudness", None)
+            if al is not None:
+                parts.append(f"al={int(al.enabled)}:{al.ref_volume}:{al.max_bass_db}:{al.max_treble_db}")
             # limiter 参与 _make_offline_fx 离线链，参数变化影响 wet
             parts.append(f"lim={int(d.limiter.enabled)}:{d.limiter.threshold_db}:"
                          f"{d.limiter.release_ms}")
@@ -914,8 +1051,10 @@ class Player:
                             fs = pinf["samplerate"]
                         if pinf.get("channels"):
                             channels = pinf["channels"]
-                    # RG 模式且文件带标签：测量无意义（播放走标签路径）
-                    if self._rg_mode_enabled() and pinf.get("rg_track") is not None:
+                    # RG 模式且文件带标签且无效果链：测量无意义（播放直接走标签路径）
+                    # 若开启了效果链，仍需干湿双路测量以抵消效果链引入的净增益变化
+                    if (self._rg_mode_enabled() and pinf.get("rg_track") is not None
+                            and not self._any_fx_enabled()):
                         measured = "skip"
                     else:
                         dry, wet = self._measure_track(
@@ -933,7 +1072,12 @@ class Player:
 
                 if task[2] >= 1 and isinstance(measured, tuple):
                     if task[3] == self._loudness_generation and self._path == path:
-                        self._apply_loudness_result(measured[0], measured[1])
+                        if (self._rg_mode_enabled() and self._file is not None
+                                and getattr(self._file, "replaygain_track_db", None) is not None):
+                            self._apply_rg_fx_compensation(measured[0], measured[1])
+                        else:
+                            self._apply_loudness_result(measured[0], measured[1])
+                        self._apply_content_tuning_for_path(path)
             except Exception:
                 pass
             finally:
@@ -943,18 +1087,66 @@ class Player:
                     self._pp_cur_path = None
                     self._pp_cur_prio = -1
 
+    def _auto_tune_enabled(self) -> bool:
+        at = getattr(self.dsp_config, "auto_tune", None) if self.dsp_config else None
+        return bool(at and at.enabled)
+
+    def _apply_content_tuning_for_path(self, path: str) -> None:
+        """若启用内容感知自适应调音，按缓存的单曲音频特征动态微调 DSP 模块参数。"""
+        if not self._auto_tune_enabled() or not self.dsp_config:
+            self._last_auto_tune_summary = ""
+            return
+        feats = self._content_features_cache.get(path)
+        if feats is None:
+            return
+        from .content_analyzer import compute_adaptive_tuning
+        strength = float(getattr(self.dsp_config.auto_tune, "strength", 0.6))
+        offsets = compute_adaptive_tuning(feats, strength=strength)
+        self._last_auto_tune_summary = offsets.summary
+        # 基于 dsp_config 原始配置做有界微调，不修改原配置值
+        if self.exciter is not None and self.exciter.enabled:
+            base_mix = float(self.dsp_config.exciter.mix)
+            self.exciter.mix = float(min(max(base_mix * offsets.exciter_mix_scale, 0.0), 0.5))
+            base_drive = float(getattr(self.dsp_config.exciter, "drive", 2.0))
+            self.exciter.drive = float(min(max(base_drive * offsets.exciter_drive_scale, 0.5), 4.0))
+        if self.vbe is not None and self.vbe.enabled:
+            base_db = float(self.dsp_config.vbe.gain_db)
+            adj_db = float(min(max(base_db + offsets.vbe_gain_offset_db, -12.0), 3.0))
+            self.vbe.gain = float(10.0 ** (adj_db / 20.0))
+        if self.multiband is not None and self.multiband.enabled:
+            base_mb = float(self.dsp_config.multiband.mix)
+            self.multiband.mix = float(min(max(base_mb * offsets.multiband_mix_scale, 0.0), 1.0))
+        if self.widener is not None and self.widener.enabled:
+            base_w = float(self.dsp_config.widener.width)
+            self.widener.width = float(min(max(base_w + offsets.widener_width_offset, 1.0), 2.0))
+
     def _measure_track(self, path: str, fs: int, channels: int,
                        headers=None, cancel_event=None) -> tuple:
         """整曲干湿双路测量（预处理管线唯一测量入口）。
 
+        若启用内容感知自适应调音，顺带提取单曲音频特征（零额外解码开销）。
         返回 (dry_lufs, wet_lufs)；失败/被取消返回 (-inf, -inf)。
         """
         analyzer = LoudnessAnalyzer(target_lufs=self.loudness_target_lufs)
-        fx_process = self._make_offline_fx() if self._any_fx_enabled() else None
-        return analyzer.measure_dual(
+        fx_process = self._make_offline_fx(fs=fs, channels=channels) if self._any_fx_enabled() else None
+        acc = None
+        on_dry = None
+        if self._auto_tune_enabled():
+            from .content_analyzer import ContentFeatureAccumulator
+            acc = ContentFeatureAccumulator(fs=fs, channels=channels)
+            on_dry = acc.feed
+        res = analyzer.measure_dual(
             path, fs, channels, headers=headers,
             cancel_event=cancel_event, fx_process=fx_process,
-            resampler=self._resampler_name)
+            resampler=self._resampler_name,
+            on_dry_chunk=on_dry)
+        if acc is not None:
+            feats = acc.finalize()
+            if feats is not None:
+                self._content_features_cache[path] = feats
+                if len(self._content_features_cache) > 512:
+                    self._content_features_cache.pop(next(iter(self._content_features_cache)))
+        return res
 
     def shutdown_pipeline(self):
         """停止预处理 worker（应用退出时调用；幂等）"""
@@ -983,6 +1175,17 @@ class Player:
         if (self._rg_mode_enabled() and self._file is not None
                 and self._apply_replaygain_tag()):
             self._loudness_generation += 1  # 使在测/在队的旧高优先级任务失效
+            if not self._any_fx_enabled():
+                return
+            # 开启了效果链：先立即应用干声 RG 增益，再叠加缓存或后台干湿差补偿
+            if self.loudness_cache is not None:
+                cached = self.loudness_cache.get(path, sig=self._fx_signature())
+                if cached is not None and self._apply_rg_fx_compensation(*cached):
+                    return
+            with self._pp_cv:
+                if self._pp_cancel_cur is not None and self._pp_cur_prio >= 1:
+                    self._pp_cancel_cur.set()
+            self._pp_enqueue(path, headers, prio=1, gen=self._loudness_generation)
             return
         # 缓存命中（内存层 → 磁盘层）：增益即时生效，无需测量
         if self.loudness_cache is not None:
@@ -1012,43 +1215,119 @@ class Player:
                 return True
             if name == "exciter" and self.exciter and self.exciter.enabled:
                 return True
+            if name == "multiband" and self.multiband and self.multiband.enabled:
+                return True
+            if name == "sbr" and self.sbr and self.sbr.enabled:
+                return True
+            if name == "dynamic_eq" and self.dynamic_eq and self.dynamic_eq.enabled:
+                return True
+            if name == "transient" and self.transient and self.transient.enabled:
+                return True
             if name == "widener" and self.widener and self.widener.enabled:
+                return True
+            if name == "convolver" and self.convolver and self.convolver.enabled:
+                return True
+            if name == "crossfeed" and self.crossfeed and self.crossfeed.enabled:
+                return True
+            if name == "adaptive_loudness" and self.adaptive_loudness and self.adaptive_loudness.enabled:
                 return True
             if name == "limiter" and self.limiter and self.limiter.enabled:
                 return True
         return False
 
-    def _make_offline_fx(self):
+    def _make_offline_fx(self, fs: int | None = None, channels: int | None = None):
         """构建效果链离线副本（供响度分析的湿路测量，不含响度补偿本身）"""
         chain = self.dsp_config.chain if self.dsp_config else []
+        use_fs = int(fs or self._samplerate)
+        use_ch = int(channels or self._channels)
         mods = []
         for name in chain:
             if name == "eq" and self.equalizer and self.equalizer.enabled:
-                mods.append(Equalizer(fs=self._samplerate,
+                mods.append(Equalizer(fs=use_fs,
                                       bands_db=list(self._eq_bands or [0.0] * 10),
                                       q_values=self._eq_q,
-                                      channels=self._channels,
+                                      channels=use_ch,
                                       center_hz=self._eq_center,
                                       band_types=self._eq_types,
                                       preamp_db=self._eq_preamp))
             elif name == "vbe" and self.vbe and self.vbe.enabled:
                 mods.append(VirtualBassEnhancer(
-                    fs=self._samplerate, channels=self._channels,
+                    fs=use_fs, channels=use_ch,
                     gain_db=self.dsp_config.vbe.gain_db))
             elif name == "exciter" and self.exciter and self.exciter.enabled:
                 mods.append(Exciter(
-                    fs=self._samplerate, channels=self._channels,
+                    fs=use_fs, channels=use_ch,
                     freq_hz=self.dsp_config.exciter.freq_hz,
-                    mix=self.dsp_config.exciter.mix))
+                    mix=self.dsp_config.exciter.mix,
+                    drive=getattr(self.dsp_config.exciter, "drive", 2.0)))
+            elif name == "multiband" and self.multiband and self.multiband.enabled and _HAS_MULTIBAND:
+                mb_cfg = self.dsp_config.multiband
+                mods.append(MultibandDynamics(
+                    fs=use_fs, channels=use_ch,
+                    preset=mb_cfg.preset,
+                    low_hz=mb_cfg.low_hz,
+                    high_hz=mb_cfg.high_hz,
+                    mix=mb_cfg.mix))
+            elif name == "sbr" and self.sbr and self.sbr.enabled and _HAS_SBR:
+                sbr_cfg = self.dsp_config.sbr
+                mods.append(SpectralBandReplicator(
+                    fs=use_fs, channels=use_ch,
+                    mix=sbr_cfg.mix,
+                    auto_detect=sbr_cfg.auto_detect,
+                    manual_cutoff_hz=sbr_cfg.manual_cutoff_hz))
+            elif name == "dynamic_eq" and self.dynamic_eq and self.dynamic_eq.enabled and _HAS_DYNAMIC_EQ:
+                deq_cfg = self.dsp_config.dynamic_eq
+                mods.append(DynamicEQ(
+                    fs=use_fs, channels=use_ch,
+                    deess_freq_hz=deq_cfg.deess_freq_hz,
+                    deess_threshold_db=deq_cfg.deess_threshold_db,
+                    deess_max_cut_db=deq_cfg.deess_max_cut_db,
+                    bass_punch_db=deq_cfg.bass_punch_db,
+                    deess_ratio_threshold_db=getattr(deq_cfg, "deess_ratio_threshold_db", 0.0)))
+            elif name == "transient" and self.transient and self.transient.enabled and _HAS_TRANSIENT:
+                trn_cfg = self.dsp_config.transient
+                mods.append(TransientShaper(
+                    fs=use_fs, channels=use_ch,
+                    attack_db=trn_cfg.attack_db,
+                    sustain_db=trn_cfg.sustain_db))
             elif name == "widener" and self.widener and self.widener.enabled:
+                w_cfg = self.dsp_config.widener
                 mods.append(StereoWidener(
-                    fs=self._samplerate, channels=self._channels,
-                    width=self.dsp_config.widener.width,
-                    hp_freq_hz=self.dsp_config.widener.hp_freq_hz,
-                    room_mix=self.dsp_config.widener.room_mix))
+                    fs=use_fs, channels=use_ch,
+                    width=w_cfg.width,
+                    hp_freq_hz=w_cfg.hp_freq_hz,
+                    room_mix=w_cfg.room_mix,
+                    room_predelay_ms=w_cfg.room_predelay_ms,
+                    room_decay=w_cfg.room_decay,
+                    room_damping=w_cfg.room_damping))
+            elif name == "convolver" and self.convolver and self.convolver.enabled and _HAS_CONVOLVER:
+                cv_cfg = self.dsp_config.convolver
+                mods.append(Convolver(
+                    fs=use_fs, channels=use_ch,
+                    ir_path=cv_cfg.ir_path,
+                    mix=cv_cfg.mix,
+                    gain_db=cv_cfg.gain_db,
+                    auto_normalize=cv_cfg.auto_normalize,
+                    block_size=cv_cfg.block_size))
+            elif name == "crossfeed" and self.crossfeed and self.crossfeed.enabled and _HAS_CROSSFEED:
+                cf_cfg = self.dsp_config.crossfeed
+                mods.append(Crossfeed(
+                    fs=use_fs, channels=use_ch,
+                    fcut_hz=cf_cfg.fcut_hz,
+                    feed_db=cf_cfg.feed_db,
+                    itd_ms=cf_cfg.itd_ms))
+            elif name == "adaptive_loudness" and self.adaptive_loudness and self.adaptive_loudness.enabled and _HAS_ADAPTIVE_LOUDNESS:
+                al_cfg = self.dsp_config.adaptive_loudness
+                al = AdaptiveLoudness(
+                    fs=use_fs, channels=use_ch,
+                    ref_volume=al_cfg.ref_volume,
+                    max_bass_db=al_cfg.max_bass_db,
+                    max_treble_db=al_cfg.max_treble_db)
+                al.set_volume(self.volume)
+                mods.append(al)
             elif name == "limiter" and self.limiter and self.limiter.enabled:
                 mods.append(SoftLimiter(
-                    fs=self._samplerate,
+                    fs=use_fs,
                     threshold_db=self.dsp_config.limiter.threshold_db,
                     release_ms=self.dsp_config.limiter.release_ms))
 
@@ -1061,6 +1340,24 @@ class Player:
             return block
 
         return fx_process
+
+    def _apply_rg_fx_compensation(self, dry_lufs: float, wet_lufs: float) -> bool:
+        """RG 模式下叠加效果链干湿响度差，防止效果链净增益推爆限幅器。"""
+        neg_inf = float("-inf")
+        if dry_lufs == neg_inf or wet_lufs == neg_inf:
+            return False
+        tag = getattr(self._file, "replaygain_track_db", None)
+        if tag is None or not self.loudness_enabled:
+            return False
+        ref = -18.0
+        if self.dsp_config:
+            ref = float(getattr(self.dsp_config.loudness, "rg_reference_lufs", -18.0))
+        offset = self.loudness_target_lufs - ref
+        fx_delta = float(np.clip(dry_lufs - wet_lufs, -12.0, 6.0))
+        gain_db = float(np.clip(tag + offset + fx_delta, -24.0, 24.0))
+        self.loudness_gain_db = gain_db
+        self._loudness_gain_linear = float(10 ** (gain_db / 20.0))
+        return True
 
     def _apply_loudness_result(self, dry_lufs: float, wet_lufs: float,
                                max_boost: float = 6.0, max_cut: float = -12.0) -> bool:
@@ -1233,7 +1530,7 @@ class Player:
             # knee 取自限幅器天花板——限幅器正常工作时其输出全部落在直通
             # 区内，本级零参与；仅真正越限的信号进入渐近饱和段。替代
             # np.clip 硬削：硬削的方波化谐波是最可闻的失真
-            _soft_clip_inplace(out, self._clip_knee)
+            self.softclip_samples += _soft_clip_inplace(out, self._clip_knee)
             outdata[:] = out
 
             mono = out.mean(axis=1) if out.ndim > 1 else out
@@ -1561,6 +1858,78 @@ class Player:
                 pass
         return True
 
+    def _dsp_stat_update(self, name: str, before: np.ndarray, after: np.ndarray) -> None:
+        """按块更新 DSP 单级能量/峰值统计（解码线程内低开销近似诊断）。
+
+        delta_db 是模块输出 RMS 与输入 RMS 的差：正值表示该级净增能，
+        负值表示净衰减。它不是严格频响，但足以定位多段压缩、动态 EQ、
+        响度补偿或限幅器是否在音乐播放中持续显著介入。
+        """
+        if before is None or after is None or before.size == 0 or after.size == 0:
+            return
+        try:
+            b64 = before.astype(np.float64, copy=False)
+            a64 = after.astype(np.float64, copy=False)
+            bsq = float(np.sum(b64 * b64))
+            asq = float(np.sum(a64 * a64))
+            if bsq <= 1e-12 or asq <= 1e-12:
+                return
+            st = self._dsp_stats.setdefault(name, {
+                "blocks": 0, "delta_sum_db": 0.0, "delta_peak_pos_db": 0.0,
+                "delta_peak_neg_db": 0.0, "out_peak_lin": 0.0,
+            })
+            delta = 10.0 * np.log10(max(asq / bsq, 1e-12))
+            st["blocks"] += 1
+            st["delta_sum_db"] += float(delta)
+            st["delta_peak_pos_db"] = max(st["delta_peak_pos_db"], float(delta))
+            st["delta_peak_neg_db"] = min(st["delta_peak_neg_db"], float(delta))
+            st["out_peak_lin"] = max(st["out_peak_lin"], float(np.max(np.abs(a64))))
+        except Exception:
+            pass
+
+    def _dsp_stats_snapshot(self) -> dict:
+        out = {}
+        for name, st in self._dsp_stats.items():
+            blocks = max(1, int(st.get("blocks", 0)))
+            out[name] = {
+                "avg_delta_db": round(float(st.get("delta_sum_db", 0.0)) / blocks, 2),
+                "peak_pos_db": round(float(st.get("delta_peak_pos_db", 0.0)), 2),
+                "peak_neg_db": round(float(st.get("delta_peak_neg_db", 0.0)), 2),
+                "out_peak_db": round(20.0 * np.log10(max(float(st.get("out_peak_lin", 0.0)), 1e-9)), 2),
+            }
+        return out
+
+    def _native_dsp_meters(self) -> dict:
+        """收集各非线性/动态模块的原生衰减与失真统计。"""
+        meters = {}
+        if self.limiter is not None:
+            meters["limiter"] = {
+                "peak_gr_db": round(float(getattr(self.limiter, "peak_gr_db", 0.0)), 2),
+                "avg_gr_db": round(float(getattr(self.limiter, "avg_gr_db", 0.0)), 3),
+                "true_peak_db": round(float(getattr(self.limiter, "true_peak_db", float("-inf"))), 2),
+                "active_samples": int(getattr(self.limiter, "active_samples", 0)),
+            }
+        if self.multiband is not None and hasattr(self.multiband, "meter"):
+            try:
+                meters["multiband"] = self.multiband.meter()
+            except Exception:
+                pass
+        if self.dynamic_eq is not None:
+            meters["dynamic_eq"] = {
+                "peak_gr_db": round(float(getattr(self.dynamic_eq, "peak_gr_db", 0.0)), 2),
+                "avg_gr_db": round(float(getattr(self.dynamic_eq, "avg_gr_db", 0.0)), 3),
+            }
+        if self.exciter is not None:
+            meters["exciter"] = {
+                "last_nonlinear_db": round(float(getattr(self.exciter, "last_nonlinear_db", float("-inf"))), 2),
+                "peak_nonlinear_db": round(float(getattr(self.exciter, "peak_nonlinear_db", float("-inf"))), 2),
+                "avg_nonlinear_db": round(float(getattr(self.exciter, "avg_nonlinear_db", float("-inf"))), 2),
+                "added_peak_lin": round(float(getattr(self.exciter, "nonlinear_peak_lin", 0.0)), 5),
+            }
+        if self.softclip_samples:
+            meters["output_softclip"] = {"saturated_samples": int(self.softclip_samples)}
+        return meters
+
     def _process_chain(self, data: np.ndarray) -> np.ndarray:
         """按 dsp.chain 顺序执行启用的 DSP 模块（全程 float64，链尾统一转回 float32）。
 
@@ -1573,6 +1942,7 @@ class Player:
         in_dtype = data.dtype
         work = data.astype(np.float64, copy=False)
         for name in chain:
+            before = work
             try:
                 if name == "eq":
                     if self.equalizer and self.equalizer.enabled:
@@ -1583,9 +1953,24 @@ class Player:
                 elif name == "exciter":
                     if self.exciter and self.exciter.enabled:
                         work = self.exciter.process(work)
+                elif name == "multiband":
+                    if self.multiband and self.multiband.enabled:
+                        work = self.multiband.process(work)
+                elif name == "sbr":
+                    if self.sbr and self.sbr.enabled:
+                        work = self.sbr.process(work)
+                elif name == "dynamic_eq":
+                    if self.dynamic_eq and self.dynamic_eq.enabled:
+                        work = self.dynamic_eq.process(work)
+                elif name == "transient":
+                    if self.transient and self.transient.enabled:
+                        work = self.transient.process(work)
                 elif name == "widener":
                     if self.widener and self.widener.enabled:
                         work = self.widener.process(work)
+                elif name == "convolver":
+                    if self.convolver and self.convolver.enabled:
+                        work = self.convolver.process(work)
                 elif name == "crossfeed":
                     if self.crossfeed and self.crossfeed.enabled:
                         work = self.crossfeed.process(work)
@@ -1597,9 +1982,12 @@ class Player:
                     work = self._apply_loudness_gain(work)
                 elif name == "limiter":
                     if self.limiter and self.limiter.enabled:
-                        vol = max(0.05, float(self.volume))
+                        # 仅在音量 > 1.0 时下压阈值保天花板；音量 <= 1.0 时不放宽超过基础阈值，
+                        # 避免播放中途调大音量导致环形缓冲内已放宽的数据瞬间削波
+                        vol = max(1.0, float(self.volume))
                         self.limiter.set_threshold(self._lim_base_threshold / vol)
                         work = self.limiter.process(work)
+                self._dsp_stat_update(name, before, work)
             except Exception:
                 # 单级失败：跳过该级（保留原始数据），计数供诊断
                 self._dsp_process_errors += 1
@@ -1629,8 +2017,18 @@ class Player:
             self.vbe.reset()
         if self.exciter:
             self.exciter.reset()
+        if self.multiband:
+            self.multiband.reset()
+        if self.sbr:
+            self.sbr.reset()
+        if self.dynamic_eq:
+            self.dynamic_eq.reset()
+        if self.transient:
+            self.transient.reset()
         if self.widener:
             self.widener.reset()
+        if self.convolver:
+            self.convolver.reset()
         if self.crossfeed:
             self.crossfeed.reset()
         if self.adaptive_loudness:
@@ -1638,6 +2036,8 @@ class Player:
         if self.limiter:
             self.limiter.reset()
         self._current_gain = self._loudness_gain_linear
+        self._dsp_stats.clear()
+        self.softclip_samples = 0
 
     def pause(self):
         if self.state == PlayState.PLAYING:
@@ -1777,18 +2177,49 @@ class Player:
         self._detected_rate = 0  # 强制重新探测（感知设备插拔）
         self._detect_target_rate()
 
+    def reopen_output_stream(self) -> bool:
+        """热重建音频输出流以无缝切换到新的输出设备（保持当前解码与播放进度）。"""
+        if self._stream is None:
+            self._detected_rate = 0
+            return False
+        was_playing = self.state == PlayState.PLAYING
+        self._detected_rate = 0
+        try:
+            self._close_stream()
+            self._open_stream()
+            if not was_playing and self._stream is not None:
+                self._stream.stop()
+            return True
+        except Exception as e:
+            log_warning(f"切换输出设备重开音频流失败: {e}")
+            return False
+
     def chain_info(self) -> dict:
         """当前音频链路保真度信息（供 UI 链路状态行 / 诊断）"""
         chain = self.dsp_config.chain if self.dsp_config else []
         active = []
         if "eq" in chain and self.equalizer and self.equalizer.enabled:
             active.append("EQ")
+        if "convolver" in chain and self.convolver and self.convolver.enabled:
+            active.append("卷积")
         if "vbe" in chain and self.vbe and self.vbe.enabled:
             active.append("VBE")
         if "exciter" in chain and self.exciter and self.exciter.enabled:
             active.append("激励")
+        if "multiband" in chain and self.multiband and self.multiband.enabled:
+            active.append("多段")
+        if "sbr" in chain and self.sbr and self.sbr.enabled:
+            active.append("SBR")
+        if "dynamic_eq" in chain and self.dynamic_eq and self.dynamic_eq.enabled:
+            active.append("动态EQ")
+        if "transient" in chain and self.transient and self.transient.enabled:
+            active.append("瞬态")
         if "widener" in chain and self.widener and self.widener.enabled:
             active.append("声场")
+        if "crossfeed" in chain and self.crossfeed and self.crossfeed.enabled:
+            active.append("交叉馈送")
+        if "adaptive_loudness" in chain and self.adaptive_loudness and self.adaptive_loudness.enabled:
+            active.append("等响")
         if "loudness" in chain and self.loudness_enabled:
             active.append("响度")
         if "limiter" in chain and self.limiter and self.limiter.enabled:
@@ -1811,6 +2242,9 @@ class Player:
             "exclusive_error": self._exclusive_error,
             "gapless_ready": self.gapless_enabled and self._preloaded_path is not None,
             "underruns": self.underruns,
+            "dsp_stats": self._dsp_stats_snapshot(),
+            "dsp_meters": self._native_dsp_meters(),
+            "auto_tune": self._last_auto_tune_summary,
         }
 
     # ---------- DSP 控制接口 ----------

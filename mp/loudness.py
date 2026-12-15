@@ -129,21 +129,25 @@ class LoudnessAnalyzer:
                      headers: dict | None = None,
                      cancel_event: Optional[threading.Event] = None,
                      fx_process: Optional[Callable] = None,
-                     resampler: str = "swr") -> tuple:
+                     resampler: str = "swr",
+                     on_dry_chunk: Optional[Callable] = None) -> tuple:
         """一次解码同时测量干信号与过效果链后的湿信号响度。
 
         fs 为测量（=播放输出）采样率：解码侧按 fs 预采样，保证 K-weighting
         计量口径与实际播放一致。
         fx_process(block)->block 为效果链离线回调（不含响度补偿与限幅后的 makeup），
+        on_dry_chunk(block) 可选旁路接收原始干信号块（供内容特征分析复用解码流）。
         返回 (dry_lufs, wet_lufs)；效果链失败时 wet 为 -inf。"""
         return self._measure_stream(audio_path, fs, channels,
-                                    headers, cancel_event, fx_process, resampler)
+                                    headers, cancel_event, fx_process,
+                                    resampler, on_dry_chunk=on_dry_chunk)
 
     def _measure_stream(self, audio_path: str, fs: int, channels: int,
                         headers: dict | None,
                         cancel_event: Optional[threading.Event],
                         fx_process: Optional[Callable],
-                        resampler: str = "swr") -> tuple:
+                        resampler: str = "swr",
+                        on_dry_chunk: Optional[Callable] = None) -> tuple:
         if not _HAS_SCIPY:
             return float("-inf"), float("-inf")
 
@@ -181,6 +185,11 @@ class LoudnessAnalyzer:
                 chunk = f.read(block_size, dtype="float32", always_2d=True)
                 if chunk.shape[0] == 0:
                     break
+                if on_dry_chunk is not None:
+                    try:
+                        on_dry_chunk(chunk)
+                    except Exception:
+                        pass
 
                 # 湿信号：先过效果链（失败则放弃湿路测量，不影响干路）
                 chunk_w = chunk

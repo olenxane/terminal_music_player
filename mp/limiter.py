@@ -87,6 +87,18 @@ class SoftLimiter:
         self._channels = 0
         # 释放平滑的一极滤波器状态
         self._zi_release = np.zeros(1)
+        # 增益衰减/真峰值统计（reset 清零）
+        self.last_gr_db = 0.0
+        self.peak_gr_db = 0.0
+        self.true_peak_lin = 0.0
+        self.true_peak_db = float("-inf")
+        self.active_samples = 0
+        self._gr_sum_db = 0.0
+        self._gr_frames = 0
+
+    @property
+    def avg_gr_db(self) -> float:
+        return self._gr_sum_db / self._gr_frames if self._gr_frames else 0.0
 
     def set_threshold(self, linear: float) -> None:
         """运行时更新线性阈值（音量感知限幅用）。
@@ -152,6 +164,18 @@ class SoftLimiter:
 
         out = delayed * gain[:, np.newaxis]
 
+        # 增益衰减与真峰值统计：诊断限幅器是否频繁介入，而不是只凭输出电平猜测
+        if n > 0:
+            gr_pos = -20.0 * np.log10(np.maximum(gain, 1e-9))
+            self.last_gr_db = float(np.max(gr_pos)) if gr_pos.size else 0.0
+            self.peak_gr_db = max(self.peak_gr_db, self.last_gr_db)
+            self._gr_sum_db += float(np.sum(gr_pos))
+            self._gr_frames += int(gr_pos.size)
+            tp = float(np.max(lookahead_peak)) if lookahead_peak.size else 0.0
+            self.true_peak_lin = max(self.true_peak_lin, tp)
+            self.true_peak_db = max(self.true_peak_db, 20.0 * np.log10(max(tp, 1e-9)))
+            self.active_samples += int(np.count_nonzero(gr_pos > 0.05))
+
         # 更新滚动历史为最近 hist_len 个输入样本
         if n > 0:
             self._hist = ext[-self._hist_len:, :].copy() \
@@ -175,26 +199,60 @@ class SoftLimiter:
         return peaks if peaks is not None else np.zeros(0)
 
     def reset(self):
-        """清空延迟线、历史与包络状态（Seek 时调用）"""
+        """清空延迟线、历史、包络与统计状态（Seek 时调用）"""
         self._hist = np.zeros((self._hist_len, max(self._channels, 1)))
         self._zi_release = np.zeros(1)
+        self.last_gr_db = 0.0
+        self.peak_gr_db = 0.0
+        self.true_peak_lin = 0.0
+        self.true_peak_db = float("-inf")
+        self.active_samples = 0
+        self._gr_sum_db = 0.0
+        self._gr_frames = 0
 
 
 def _soft_knee_gain(peak: np.ndarray, threshold: float, knee_db: float) -> np.ndarray:
-    """由前瞻峰值计算软膝目标增益（≤1），向量化分段实现。"""
-    gain = np.ones_like(peak)
+    """由前瞻峰值计算下置软膝目标增益（≤1），确保输出严格不超过 threshold。
+
+    - peak <= knee_lower (threshold - knee_db): 直通，gain = 1
+    - knee_lower < peak < threshold: 在对数域二次平滑压限，输出平缓逼近 threshold
+    - peak >= threshold: 严格压至 threshold / peak，不向链尾泄漏过冲
+    """
+    gain = np.ones_like(peak, dtype=np.float64)
     if peak.size == 0:
         return gain
-    knee_upper = threshold * (10 ** (knee_db / 20.0))
 
-    above = peak > threshold
-    if not above.any():
+    if knee_db <= 0.0:
+        above = peak > threshold
+        if above.any():
+            gain[above] = threshold / peak[above]
         return gain
 
-    p = peak[above]
-    linear_gain = threshold / p
-    # 软膝区间内做二次平滑过渡，膝外走线性
-    t = np.clip((p - threshold) / (knee_upper - threshold), 0.0, 1.0)
-    g = 1.0 + t * t * (linear_gain - 1.0)
-    gain[above] = g
+    knee_lower = threshold * (10.0 ** (-knee_db / 20.0))
+    above_lower = peak > knee_lower
+    if not above_lower.any():
+        return gain
+
+    p = peak[above_lower]
+    g = np.empty_like(p, dtype=np.float64)
+
+    # 软膝过渡区 [threshold - knee_db, threshold)：对数域二次柔和压限
+    # x_db = 20*log10(p / threshold) ∈ (-W, 0)，gr_db = -(x_db + W)^2 / (4W)
+    # 在 x_db = -W 处 C1 衔接直通段（gain=1）；在 x_db = 0 处 C1 衔接指数渐近段，
+    # 保证全段单调且输出严格不超过 threshold
+    hard = p >= threshold
+    soft = ~hard
+    if soft.any():
+        ps = p[soft]
+        x_db = 20.0 * np.log10(ps / threshold)
+        gr_db = -((x_db + knee_db) ** 2) / (4.0 * knee_db)
+        g[soft] = 10.0 ** (gr_db / 20.0)
+
+    if hard.any():
+        ph = p[hard]
+        x_db = 20.0 * np.log10(ph / threshold)
+        y_db = -(knee_db * 0.25) * np.exp(-2.0 * x_db / knee_db)
+        g[hard] = 10.0 ** ((y_db - x_db) / 20.0)
+
+    gain[above_lower] = g
     return gain

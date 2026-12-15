@@ -112,6 +112,7 @@ class EqualizerConfig:
     band_count: int = 10  # 10 段或 30 段（1/3 倍频程）
     preamp_db: float = 0.0  # EQ 前级增益 ±24dB，给大增益频段留动态余量
     autoeq_file: str = ""  # AutoEq 预设文件
+    autoeq_model: str = ""  # 内置 AutoEq 耳机型号 ID 或名称（autoeq_file 为空时生效）
     autoeq_bands: list = field(default_factory=list)  # AutoEq 解析产物
     autoeq_preamp_db: float = 0.0  # AutoEq 预设自带的 Preamp
     warnings: list = field(default_factory=list)
@@ -174,7 +175,7 @@ class LoudnessConfig:
 @dataclass
 class VbeConfig:
     enabled: bool = False
-    gain_db: float = -3.0
+    gain_db: float = -9.0   # 默认显著收敛：低频谐波只做小扬声器补偿，避免二次母带浑浊
 
 
 @dataclass
@@ -190,15 +191,30 @@ class ExciterConfig:
     enabled: bool = True
     freq_hz: float = 3500.0   # 激励起始频率
     mix: float = 0.15         # 谐波混合比例 0~0.5
+    drive: float = 2.0        # 软饱和驱动 0.5~4.0，越低越干净
 
 
 @dataclass
 class WidenerConfig:
-    """声场展宽器：M/S 立体声扩展，低频自动保持居中；可选房间混响"""
+    """声场展宽器：M/S 立体声扩展，低频自动保持居中；8×8 Hadamard FDN 混响"""
     enabled: bool = True
     width: float = 1.3        # 展宽系数 1.0(原始)~2.0
     hp_freq_hz: float = 250.0  # 侧通道高通截止，低于此频率保持单声道
     room_mix: float = 0.0     # 房间混响湿量 0~1，默认关闭
+    room_predelay_ms: float = 18.0
+    room_decay: float = 0.45
+    room_damping: float = 0.5
+
+
+@dataclass
+class ConvolverConfig:
+    """FFT 分段卷积引擎：支持 1ch / 2ch / 4ch True Stereo WAV 脉冲响应"""
+    enabled: bool = False
+    ir_path: str = ""
+    mix: float = 1.0
+    gain_db: float = 0.0
+    auto_normalize: bool = True
+    block_size: int = 1024
 
 
 @dataclass
@@ -215,12 +231,54 @@ class AdaptiveLoudnessConfig:
     """ISO 226 等响度动态补偿：小音量自动补低高频，大音量自动归零"""
     enabled: bool = False
     ref_volume: float = 0.85
-    max_bass_db: float = 7.5
-    max_treble_db: float = 3.0
+    max_bass_db: float = 3.0    # 默认温和补偿，避免与 VBE/EQ 低频增强叠加轰头
+    max_treble_db: float = 1.5
 
 
-# DSP 链默认顺序：整形类在前，电平管理类在后
-DEFAULT_DSP_CHAIN = ["eq", "vbe", "exciter", "widener", "crossfeed", "adaptive_loudness", "loudness", "limiter"]
+@dataclass
+class MultibandConfig:
+    """3 段 LR4 多段动态处理器（低音紧致弹性 + 人声清亮靠前 + 高频通透去齿音）"""
+    enabled: bool = False
+    preset: str = "master_hd"   # master_hd / clear_vocal / deep_bass / custom
+    low_hz: float = 180.0
+    high_hz: float = 3500.0
+    mix: float = 1.0
+
+
+@dataclass
+class DynamicEqConfig:
+    """动态 EQ（De-esser 齿音动态抑制 + 可选低频动态托举）"""
+    enabled: bool = False
+    deess_freq_hz: float = 6500.0
+    deess_threshold_db: float = -20.0
+    deess_max_cut_db: float = 3.0
+    bass_punch_db: float = 0.0
+    deess_ratio_threshold_db: float = 6.0  # 齿音/人声主体相对频谱门限；0=旧版纯绝对电平
+
+
+@dataclass
+class TransientShaperConfig:
+    """双包络瞬态整形器（Attack 起音 + Sustain 延音）"""
+    enabled: bool = False
+    attack_db: float = 1.5
+    sustain_db: float = 0.0
+
+
+@dataclass
+class SbrConfig:
+    """频谱截断检测 + 轻量级 SBR 高频重建"""
+    enabled: bool = False
+    mix: float = 0.25
+    auto_detect: bool = True
+    manual_cutoff_hz: float = 15500.0
+
+
+# DSP 链默认顺序：先响度归一化留出动态余量，再依次整形/高频重建/动态/瞬态/声场，末端限幅兜底
+DEFAULT_DSP_CHAIN = [
+    "loudness", "eq", "convolver", "vbe", "exciter", "sbr",
+    "dynamic_eq", "transient", "multiband", "widener", "crossfeed",
+    "adaptive_loudness", "limiter",
+]
 # 合法模块名集合（chain 校验用）
 DSP_CHAIN_MODULES = set(DEFAULT_DSP_CHAIN)
 
@@ -238,15 +296,31 @@ class OutputConfig:
     device_rate: int = 0           # 设备混音率，0=自动探测默认输出设备；>0=手动指定
     device: str = ""               # 输出设备名称子串（不区分大小写），空=系统默认设备
     exclusive: bool = False        # WASAPI 独占模式：绕过系统混音器，期间其他应用无法发声
+    auto_switch_device: bool = True  # 系统默认输出设备变化时自动无缝切换输出流
+    profile_isolation: bool = False  # 配置隔离开关：开启后记忆不同输出设备的独立音质配置并自动切换
+
+
+@dataclass
+class AutoTuneConfig:
+    """内容感知自适应调音：根据单曲明暗度/低频占比/动态/声场自动微调 DSP"""
+    enabled: bool = False
+    strength: float = 0.6  # 自适应介入强度 0.0~1.0
 
 
 @dataclass
 class DspConfig:
+    scene: str = "custom"  # 场景互斥预设: custom/hifi_direct/master_hd/clear_vocal/spatial_cinema/night_warm
+    auto_tune: AutoTuneConfig = field(default_factory=AutoTuneConfig)
     loudness: LoudnessConfig = field(default_factory=LoudnessConfig)
     vbe: VbeConfig = field(default_factory=VbeConfig)
     limiter: LimiterConfig = field(default_factory=LimiterConfig)
     exciter: ExciterConfig = field(default_factory=ExciterConfig)
+    sbr: SbrConfig = field(default_factory=SbrConfig)
+    dynamic_eq: DynamicEqConfig = field(default_factory=DynamicEqConfig)
+    transient: TransientShaperConfig = field(default_factory=TransientShaperConfig)
+    multiband: MultibandConfig = field(default_factory=MultibandConfig)
     widener: WidenerConfig = field(default_factory=WidenerConfig)
+    convolver: ConvolverConfig = field(default_factory=ConvolverConfig)
     crossfeed: CrossfeedConfig = field(default_factory=CrossfeedConfig)
     adaptive_loudness: AdaptiveLoudnessConfig = field(default_factory=AdaptiveLoudnessConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
@@ -317,6 +391,8 @@ class AppConfig:
     path: str
     online_music: OnlineMusicConfig = field(default_factory=OnlineMusicConfig)
     keybindings: KeyBindingsConfig = field(default_factory=KeyBindingsConfig)
+    config_group: str = "custom"          # 当前完整配置组 id（custom 表示主配置/自定义组）
+    root_path: str = ""                    # 主 config.yaml 路径；path 是当前生效的完整配置文件
 
     def theme_names(self):
         return list(self.all_themes.keys())
@@ -402,15 +478,50 @@ def save_music_dirs(path: str, music_dirs: list) -> None:
         yaml.safe_dump(raw, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
 
 
-def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
-    raw = load_raw_config(path)
+def _inside_config_groups_dir(path: str) -> bool:
+    try:
+        parent = os.path.basename(os.path.dirname(os.path.abspath(path))).lower()
+        return parent == "config_groups"
+    except Exception:
+        return False
 
+
+def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
+    """加载生效配置。
+
+    path 指向主 config.yaml 时，会先按 active_config_group 解析到
+    config_groups/<组>.yaml；返回的 AppConfig.path 是这份完整配置文件，
+    因而热重载、GUI 保存和设备配置快照都以“当前组”为准。测试或外部
+    工具直接传入 config_groups 内文件时按原样解析，不再二次跳转。
+    """
+    root_path = os.path.abspath(path)
+    effective_path = os.path.abspath(path)
+    group_id = ""
+    if not _inside_config_groups_dir(path):
+        try:
+            from .config_groups import resolve_active_config_path
+            group_id, effective_path = resolve_active_config_path(path)
+            effective_path = os.path.abspath(effective_path)
+        except Exception:
+            # 配置组机制异常不能导致播放器完全无法启动：回退主配置原样加载
+            group_id = ""
+            effective_path = os.path.abspath(path)
+    raw = load_raw_config(effective_path)
+    cfg = build_config_from_raw(raw, effective_path)
+    cfg.config_group = group_id or os.path.splitext(os.path.basename(effective_path))[0]
+    cfg.root_path = root_path
+    return cfg
+
+
+def build_config_from_raw(raw: dict, path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
+    """由已解析的配置字典构造 AppConfig（供磁盘加载与设备配置隔离热切换共用）。"""
     eq_raw = raw.get("equalizer", {}) or {}
     eq_warnings: list = []
     autoeq_bands: list = []
     autoeq_preamp = 0.0
-    # AutoEq 预设导入：解析成功时覆盖手动均衡参数（bands/q/preamp 由预设接管）。
+    # AutoEq 预设导入：外部文件优先，其次内置型号库（解析成功时覆盖手动均衡参数）。
     autoeq_path = str(eq_raw.get("autoeq_file", "") or "").strip()
+    autoeq_model = str(eq_raw.get("autoeq_model", "") or "").strip()
     if autoeq_path:
         autoeq_path = os.path.expanduser(autoeq_path)
         if not os.path.isabs(autoeq_path):
@@ -422,6 +533,17 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
         else:
             autoeq_preamp, autoeq_bands, parse_warns = parsed
             eq_warnings.extend(parse_warns)
+    elif autoeq_model:
+        from .autoeq_db import get_autoeq_db
+        preset_obj = get_autoeq_db().get(autoeq_model)
+        if preset_obj is None:
+            matches = get_autoeq_db().search(autoeq_model, limit=1)
+            preset_obj = matches[0] if matches else None
+        if preset_obj is None:
+            eq_warnings.append(f"内置 AutoEq 耳机型号未找到: {autoeq_model}")
+        else:
+            autoeq_preamp = preset_obj.preamp_db
+            autoeq_bands = list(preset_obj.bands)
     equalizer = EqualizerConfig(
         enabled=bool(eq_raw.get("enabled", True)),
         bands_db=_resolve_eq_bands(eq_raw),
@@ -430,6 +552,7 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
         band_count=int(eq_raw.get("band_count", 10) or 10),
         preamp_db=float(min(max(eq_raw.get("preamp_db", 0.0), -24.0), 24.0)),
         autoeq_file=autoeq_path,
+        autoeq_model=autoeq_model,
         autoeq_bands=autoeq_bands,
         autoeq_preamp_db=autoeq_preamp,
         warnings=eq_warnings,
@@ -479,12 +602,21 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
         show_chain_info=bool(pb_raw.get("show_chain_info", False)),
     )
 
-    dsp_raw = raw.get("dsp", {}) or {}
+    dsp_raw_orig = raw.get("dsp", {}) or {}
+    scene_id = str(dsp_raw_orig.get("scene", "custom") or "custom").strip().lower()
+    from .dsp_presets import apply_scene_preset_to_raw, resolve_dsp_conflicts
+    dsp_raw = apply_scene_preset_to_raw(dsp_raw_orig, scene_id)
+    at_raw = dsp_raw.get("auto_tune", {}) or {}
     loud_raw = dsp_raw.get("loudness", {}) or {}
     vbe_raw = dsp_raw.get("vbe", {}) or {}
     lim_raw = dsp_raw.get("limiter", {}) or {}
     exc_raw = dsp_raw.get("exciter", {}) or {}
+    sbr_raw = dsp_raw.get("sbr", {}) or {}
+    deq_raw = dsp_raw.get("dynamic_eq", {}) or {}
+    trn_raw = dsp_raw.get("transient", {}) or {}
+    mb_raw = dsp_raw.get("multiband", {}) or {}
     wid_raw = dsp_raw.get("widener", {}) or {}
+    conv_raw = dsp_raw.get("convolver", {}) or {}
     cf_raw = dsp_raw.get("crossfeed", {}) or {}
     al_raw = dsp_raw.get("adaptive_loudness", {}) or {}
 
@@ -505,6 +637,11 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
     out_mode = str(out_raw.get("samplerate_mode", "auto") or "auto").strip().lower()
     out_resampler = str(out_raw.get("resampler", "swr") or "swr").strip().lower()
     dsp = DspConfig(
+        scene=dsp_raw.get("scene", "custom"),
+        auto_tune=AutoTuneConfig(
+            enabled=bool(at_raw.get("enabled", False)),
+            strength=float(min(max(at_raw.get("strength", 0.6), 0.0), 1.0)),
+        ),
         loudness=LoudnessConfig(
             enabled=bool(loud_raw.get("enabled", False)),
             target_lufs=float(loud_raw.get("target_lufs", -16.0)),
@@ -525,12 +662,50 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
             enabled=bool(exc_raw.get("enabled", True)),
             freq_hz=float(min(max(exc_raw.get("freq_hz", 3500.0), 1000.0), 8000.0)),
             mix=float(min(max(exc_mix, 0.0), 0.5)),
+            drive=float(min(max(exc_raw.get("drive", 2.0), 0.5), 4.0)),
+        ),
+        sbr=SbrConfig(
+            enabled=bool(sbr_raw.get("enabled", False)),
+            mix=float(min(max(sbr_raw.get("mix", 0.25), 0.0), 0.6)),
+            auto_detect=bool(sbr_raw.get("auto_detect", True)),
+            manual_cutoff_hz=float(min(max(sbr_raw.get("manual_cutoff_hz", 15500.0), 10000.0), 18500.0)),
+        ),
+        dynamic_eq=DynamicEqConfig(
+            enabled=bool(deq_raw.get("enabled", False)),
+            deess_freq_hz=float(min(max(deq_raw.get("deess_freq_hz", 6500.0), 3500.0), 10000.0)),
+            deess_threshold_db=float(min(max(deq_raw.get("deess_threshold_db", -20.0), -48.0), -6.0)),
+            deess_max_cut_db=float(min(max(deq_raw.get("deess_max_cut_db", 3.0), 0.0), 12.0)),
+            bass_punch_db=float(min(max(deq_raw.get("bass_punch_db", 0.0), 0.0), 4.0)),
+            deess_ratio_threshold_db=float(min(max(deq_raw.get("deess_ratio_threshold_db", 6.0), 0.0), 18.0)),
+        ),
+        transient=TransientShaperConfig(
+            enabled=bool(trn_raw.get("enabled", False)),
+            attack_db=float(min(max(trn_raw.get("attack_db", 1.5), -6.0), 6.0)),
+            sustain_db=float(min(max(trn_raw.get("sustain_db", 0.0), -6.0), 6.0)),
+        ),
+        multiband=MultibandConfig(
+            enabled=bool(mb_raw.get("enabled", False)),
+            preset=str(mb_raw.get("preset", "master_hd") or "master_hd").strip(),
+            low_hz=float(min(max(mb_raw.get("low_hz", 180.0), 60.0), 500.0)),
+            high_hz=float(min(max(mb_raw.get("high_hz", 3500.0), 1200.0), 8000.0)),
+            mix=float(min(max(mb_raw.get("mix", 1.0), 0.0), 1.0)),
         ),
         widener=WidenerConfig(
             enabled=bool(wid_raw.get("enabled", True)),
             width=float(min(max(wid_width, 1.0), 2.0)),
             hp_freq_hz=float(min(max(wid_raw.get("hp_freq_hz", 250.0), 80.0), 500.0)),
             room_mix=float(min(max(wid_raw.get("room_mix", 0.0), 0.0), 1.0)),
+            room_predelay_ms=float(min(max(wid_raw.get("room_predelay_ms", 18.0), 0.0), 80.0)),
+            room_decay=float(min(max(wid_raw.get("room_decay", 0.45), 0.0), 1.0)),
+            room_damping=float(min(max(wid_raw.get("room_damping", 0.5), 0.05), 0.92)),
+        ),
+        convolver=ConvolverConfig(
+            enabled=bool(conv_raw.get("enabled", False)),
+            ir_path=str(conv_raw.get("ir_path", "") or "").strip(),
+            mix=float(min(max(conv_raw.get("mix", 1.0), 0.0), 1.0)),
+            gain_db=float(min(max(conv_raw.get("gain_db", 0.0), -24.0), 24.0)),
+            auto_normalize=bool(conv_raw.get("auto_normalize", True)),
+            block_size=max(64, int(conv_raw.get("block_size", 1024) or 1024)),
         ),
         crossfeed=CrossfeedConfig(
             enabled=bool(cf_raw.get("enabled", False)),
@@ -541,8 +716,8 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
         adaptive_loudness=AdaptiveLoudnessConfig(
             enabled=bool(al_raw.get("enabled", False)),
             ref_volume=float(min(max(al_raw.get("ref_volume", 0.85), 0.2), 1.0)),
-            max_bass_db=float(min(max(al_raw.get("max_bass_db", 7.5), 0.0), 12.0)),
-            max_treble_db=float(min(max(al_raw.get("max_treble_db", 3.0), 0.0), 6.0)),
+            max_bass_db=float(min(max(al_raw.get("max_bass_db", 3.0), 0.0), 12.0)),
+            max_treble_db=float(min(max(al_raw.get("max_treble_db", 1.5), 0.0), 6.0)),
         ),
         output=OutputConfig(
             samplerate_mode=out_mode if out_mode in ("auto", "device") else "auto",
@@ -550,10 +725,14 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
             device_rate=max(0, int(out_raw.get("device_rate", 0) or 0)),
             device=str(out_raw.get("device", "") or "").strip(),
             exclusive=bool(out_raw.get("exclusive", False)),
+            auto_switch_device=bool(out_raw.get("auto_switch_device", True)),
+            profile_isolation=bool(out_raw.get("profile_isolation", False)),
         ),
         chain=chain or list(DEFAULT_DSP_CHAIN),
         chain_invalid=chain_invalid,
     )
+    if dsp.scene != "custom":
+        resolve_dsp_conflicts(dsp)
 
     themes_raw = raw.get("themes", {}) or {}
     all_themes = {k: _build_theme(k, v) for k, v in themes_raw.items()}

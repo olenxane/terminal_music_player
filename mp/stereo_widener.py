@@ -1,125 +1,211 @@
-"""声场展宽器（Stereo Width Enhancer）。
+"""声场展宽器（Stereo Widener）：M/S 矩阵 + 低频单声道保护 + 8×8 Hadamard FDN 空间混响。
 
-M/S（中侧）处理消除"头中效应"、扩大声场：
-    M = (L+R)/2（中，含全部低频能量）
-    S = (L-R)/2（侧，立体声信息）
-    S 通道高通（默认 250Hz）→ width 增益 → 重建 L' = M + width·S'，R' = M - width·S'
-侧通道被高通后，低频自动保持单声道居中（低频底盘与单声道兼容性不受损）。
-
-可选 Freeverb 风格房间混响（8 反馈梳状 + 4 全通，立体声错位延迟），
-以极低湿量叠加环境声（对应流媒体音效的"环境强度"）。混响以加法混合
-（dry 全保留 + wet·room_mix），不改变整体响度结构。
-
-反馈梳状/全通滤波器采用"段式向量化"实现：段长不超过延迟样本数时，
-段内输出只依赖段外历史，可用 numpy 整段运算，避免逐采样 Python 循环。
-
-非立体声（单声道/多于2声道）自动旁路。
+原理：
+1. M/S 分离：Mid = (L + R)/2，Side = (L - R)/2；
+2. 侧通道高通（Butterworth 2阶，默认 250Hz）：低频保持单声道居中，
+   避免低频展宽导致相位抵消与混浊；
+3. 侧通道放大（width 1.0~2.0），再重构回 L/R；
+4. 可选房间混响（room_mix > 0）：
+   - 150Hz 输入高通（防低频浑浊）
+   - Pre-delay 预延迟（默认 18ms，保持人声贴耳清晰）
+   - 早期反射（左右非对称多抽头短延迟，建立空间轮廓）
+   - 8×8 Hadamard FDN 晚混响（互质延迟线 + 环内一阶高频阻尼 + 能量守恒正交矩阵混合）
 """
 from __future__ import annotations
+import math
 import numpy as np
 
 try:
-    from scipy.signal import butter, lfilter
+    from scipy.signal import butter, sosfilt
     _HAS_SCIPY = True
 except ImportError:
     _HAS_SCIPY = False
 
 
-# Freeverb 标准梳状延迟（44.1kHz 基准，按实际采样率缩放）
-_COMB_DELAYS = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
-# Freeverb 标准全通延迟
-_ALLPASS_DELAYS = [556, 441, 341, 225]
-_COMB_FEEDBACK = 0.84     # 房间尺寸对应的反馈系数
-_ALLPASS_FEEDBACK = 0.5
-_STEREO_SPREAD = 23       # 左右声道延迟错位样本数（44.1kHz 基准）
+# 8 根互质基础延迟长度（44.1kHz 参考，覆盖 22ms ~ 59ms，避免规则共振峰）
+_FDN_BASE_DELAYS = (977, 1181, 1367, 1559, 1783, 2017, 2269, 2591)
+# 早期反射抽头（44.1kHz 参考，左右非对称，覆盖 5ms ~ 34ms）
+_ER_TAPS_L = ((223, 0.35), (467, -0.28), (881, 0.22), (1321, -0.16))
+_ER_TAPS_R = ((271, 0.35), (541, -0.28), (953, 0.22), (1487, -0.16))
 
 
-def _comb_process(x: np.ndarray, delay: int, gain: float,
-                  x_hist: np.ndarray, y_hist: np.ndarray):
-    """反馈梳状滤波器 y[n] = x[n] + gain·y[n-delay]（段式向量化）。
+class _FdnReverb:
+    """8×8 Hadamard FDN 立体声空间混响（含 Pre-delay + 早反射 + 环内高频阻尼）。"""
 
-    x_hist/y_hist 为最近 delay 个输入/输出样本，返回 (y, 新x_hist, 新y_hist)。
-    """
-    n = len(x)
-    y = np.empty_like(x)
-    pos = 0
-    while pos < n:
-        seg = min(delay, n - pos)
-        y[pos:pos + seg] = x[pos:pos + seg] + gain * y_hist[:seg]
-        y_hist = np.concatenate([y_hist[seg:], y[pos:pos + seg]])
-        x_hist = np.concatenate([x_hist[seg:], x[pos:pos + seg]])
-        pos += seg
-    return y, x_hist, y_hist
+    def __init__(self, fs: int, predelay_ms: float = 18.0,
+                 decay: float = 0.45, damping: float = 0.5):
+        self.fs = int(fs)
+        scale = self.fs / 44100.0
+        self.predelay_len = max(1, int(round(self.fs * min(max(predelay_ms, 0.0), 80.0) / 1000.0)))
+        # 衰减系数（每轮反馈增益 0.65~0.94，对应自然 RT60，严格 < 1 保证能量稳定）
+        self.feedback = float(0.65 + 0.29 * min(max(decay, 0.0), 1.0))
+        self.damp = float(min(max(damping, 0.05), 0.92))
 
+        self._delays = [max(16, int(round(d * scale))) for d in _FDN_BASE_DELAYS]
+        self._er_l = [(max(1, int(round(d * scale))), g) for d, g in _ER_TAPS_L]
+        self._er_r = [(max(1, int(round(d * scale))), g) for d, g in _ER_TAPS_R]
+        self._er_max = max(max(d for d, _ in self._er_l), max(d for d, _ in self._er_r)) + 1
 
-def _allpass_process(x: np.ndarray, delay: int, gain: float,
-                     x_hist: np.ndarray, y_hist: np.ndarray):
-    """Schroeder 全通 y[n] = x[n-delay] + gain·(y[n-delay] - x[n])（段式向量化）。"""
-    n = len(x)
-    y = np.empty_like(x)
-    pos = 0
-    while pos < n:
-        seg = min(delay, n - pos)
-        y[pos:pos + seg] = x_hist[:seg] + gain * (y_hist[:seg] - x[pos:pos + seg])
-        y_hist = np.concatenate([y_hist[seg:], y[pos:pos + seg]])
-        x_hist = np.concatenate([x_hist[seg:], x[pos:pos + seg]])
-        pos += seg
-    return y, x_hist, y_hist
+        # 输入 150Hz 一阶高通，防止低频泥泞
+        nyq = self.fs / 2.0
+        hp_fc = min(150.0, nyq * 0.4)
+        self._hp_a = float(math.exp(-2.0 * math.pi * hp_fc / self.fs))
 
-
-class _FreeverbChannel:
-    """单声道 Freeverb 混响链：8 梳状并联 → 4 全通串联（带流式历史）"""
-
-    def __init__(self, fs: int, delay_offset: int):
-        scale = fs / 44100.0
-        self.comb_delay = [max(2, int(round(d * scale)) + delay_offset) for d in _COMB_DELAYS]
-        self.ap_delay = [max(2, int(round(d * scale))) for d in _ALLPASS_DELAYS]
-        # 每个梳状的输入/输出历史（阻尼用输入端一极低通近似）
-        self.comb_xh = [np.zeros(d) for d in self.comb_delay]
-        self.comb_yh = [np.zeros(d) for d in self.comb_delay]
-        self.ap_xh = [np.zeros(d) for d in self.ap_delay]
-        self.ap_yh = [np.zeros(d) for d in self.ap_delay]
-        # 梳状输入阻尼一极低通（高频在反馈路径中衰减更快）
-        damp_c = 0.35
-        self._damp_b = [1.0 - damp_c]
-        self._damp_a = [1.0, -damp_c]
-        self._zi_damp = np.zeros(1)
-
-    def process(self, x: np.ndarray) -> np.ndarray:
-        # 并联梳状（输入先经阻尼低通）
-        wet = np.zeros_like(x)
-        damped, self._zi_damp = lfilter(self._damp_b, self._damp_a, x, zi=self._zi_damp)
-        for i, d in enumerate(self.comb_delay):
-            out, self.comb_xh[i], self.comb_yh[i] = _comb_process(
-                damped, d, _COMB_FEEDBACK, self.comb_xh[i], self.comb_yh[i])
-            wet += out
-        wet *= (1.0 / len(self.comb_delay))
-        # 串联全通扩散
-        for i, d in enumerate(self.ap_delay):
-            wet, self.ap_xh[i], self.ap_yh[i] = _allpass_process(
-                wet, d, _ALLPASS_FEEDBACK, self.ap_xh[i], self.ap_yh[i])
-        return wet
+        self.reset()
 
     def reset(self):
-        self.comb_xh = [np.zeros(d) for d in self.comb_delay]
-        self.comb_yh = [np.zeros(d) for d in self.comb_delay]
-        self.ap_xh = [np.zeros(d) for d in self.ap_delay]
-        self.ap_yh = [np.zeros(d) for d in self.ap_delay]
-        self._zi_damp = np.zeros(1)
+        self._hp_x1_l = 0.0
+        self._hp_y1_l = 0.0
+        self._hp_x1_r = 0.0
+        self._hp_y1_r = 0.0
+
+        self._pre_l = np.zeros(self.predelay_len, dtype=np.float64)
+        self._pre_r = np.zeros(self.predelay_len, dtype=np.float64)
+        self._pre_pos = 0
+
+        self._er_buf_l = np.zeros(self._er_max, dtype=np.float64)
+        self._er_buf_r = np.zeros(self._er_max, dtype=np.float64)
+        self._er_pos = 0
+
+        self._lines = [np.zeros(d, dtype=np.float64) for d in self._delays]
+        self._pos = [0] * 8
+        self._lp_state = np.zeros(8, dtype=np.float64)
+
+    def process(self, left: np.ndarray, right: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """输入立体声 1D float64 数组，返回纯湿声 (wet_l, wet_r)。"""
+        n = left.shape[0]
+        wet_l = np.empty(n, dtype=np.float64)
+        wet_r = np.empty(n, dtype=np.float64)
+
+        hp_a = self._hp_a
+        hp_g = 0.5 * (1.0 + hp_a)
+        fb = self.feedback
+        d1 = self.damp
+        d2 = 1.0 - d1
+        inv_sqrt8 = 0.35355339059327373  # 1 / sqrt(8)
+
+        pre_l = self._pre_l
+        pre_r = self._pre_r
+        pre_len = self.predelay_len
+        pre_pos = self._pre_pos
+
+        er_buf_l = self._er_buf_l
+        er_buf_r = self._er_buf_r
+        er_max = self._er_max
+        er_pos = self._er_pos
+        er_l_taps = self._er_l
+        er_r_taps = self._er_r
+
+        lines = self._lines
+        delays = self._delays
+        pos = self._pos
+        lp = self._lp_state
+
+        hx_l = self._hp_x1_l
+        hy_l = self._hp_y1_l
+        hx_r = self._hp_x1_r
+        hy_r = self._hp_y1_r
+
+        for i in range(n):
+            # 1. 输入一阶高通
+            xl = float(left[i])
+            xr = float(right[i])
+            yl = hp_g * (xl - hx_l) + hp_a * hy_l
+            hx_l = xl
+            hy_l = yl
+            yr = hp_g * (xr - hx_r) + hp_a * hy_r
+            hx_r = xr
+            hy_r = yr
+
+            # 2. Pre-delay
+            in_l = pre_l[pre_pos]
+            in_r = pre_r[pre_pos]
+            pre_l[pre_pos] = yl
+            pre_r[pre_pos] = yr
+            pre_pos += 1
+            if pre_pos >= pre_len:
+                pre_pos = 0
+
+            # 3. 早期反射
+            er_buf_l[er_pos] = in_l
+            er_buf_r[er_pos] = in_r
+            er_out_l = 0.0
+            for tap_d, tap_g in er_l_taps:
+                er_out_l += er_buf_l[(er_pos - tap_d) % er_max] * tap_g
+            er_out_r = 0.0
+            for tap_d, tap_g in er_r_taps:
+                er_out_r += er_buf_r[(er_pos - tap_d) % er_max] * tap_g
+            er_pos += 1
+            if er_pos >= er_max:
+                er_pos = 0
+
+            # 4. 读取 8 根 FDN 延迟线并做环内一阶高频阻尼
+            s0 = lines[0][pos[0]]; lp[0] = s0 * d2 + lp[0] * d1; x0 = lp[0]
+            s1 = lines[1][pos[1]]; lp[1] = s1 * d2 + lp[1] * d1; x1 = lp[1]
+            s2 = lines[2][pos[2]]; lp[2] = s2 * d2 + lp[2] * d1; x2 = lp[2]
+            s3 = lines[3][pos[3]]; lp[3] = s3 * d2 + lp[3] * d1; x3 = lp[3]
+            s4 = lines[4][pos[4]]; lp[4] = s4 * d2 + lp[4] * d1; x4 = lp[4]
+            s5 = lines[5][pos[5]]; lp[5] = s5 * d2 + lp[5] * d1; x5 = lp[5]
+            s6 = lines[6][pos[6]]; lp[6] = s6 * d2 + lp[6] * d1; x6 = lp[6]
+            s7 = lines[7][pos[7]]; lp[7] = s7 * d2 + lp[7] * d1; x7 = lp[7]
+
+            # 5. 8×8 Fast Walsh-Hadamard 蝶形正交变换（零乘法耦合）
+            a0 = x0 + x1; a1 = x0 - x1; a2 = x2 + x3; a3 = x2 - x3
+            a4 = x4 + x5; a5 = x4 - x5; a6 = x6 + x7; a7 = x6 - x7
+            b0 = a0 + a2; b1 = a1 + a3; b2 = a0 - a2; b3 = a1 - a3
+            b4 = a4 + a6; b5 = a5 + a7; b6 = a4 - a6; b7 = a5 - a7
+            h0 = (b0 + b4) * inv_sqrt8
+            h1 = (b1 + b5) * inv_sqrt8
+            h2 = (b2 + b6) * inv_sqrt8
+            h3 = (b3 + b7) * inv_sqrt8
+            h4 = (b0 - b4) * inv_sqrt8
+            h5 = (b1 - b5) * inv_sqrt8
+            h6 = (b2 - b6) * inv_sqrt8
+            h7 = (b3 - b7) * inv_sqrt8
+
+            # 6. 写回延迟线（交错注入左右声道，带反馈衰减）
+            inj_l = in_l * 0.5
+            inj_r = in_r * 0.5
+            lines[0][pos[0]] = inj_l + h0 * fb
+            lines[1][pos[1]] = inj_r + h1 * fb
+            lines[2][pos[2]] = inj_l + h2 * fb
+            lines[3][pos[3]] = inj_r + h3 * fb
+            lines[4][pos[4]] = inj_l + h4 * fb
+            lines[5][pos[5]] = inj_r + h5 * fb
+            lines[6][pos[6]] = inj_l + h6 * fb
+            lines[7][pos[7]] = inj_r + h7 * fb
+
+            for k in range(8):
+                pk = pos[k] + 1
+                pos[k] = 0 if pk >= delays[k] else pk
+
+            # 7. 立体声去相关输出（早反射 + 晚混响）
+            late_l = (x0 + x2 - x4 + x6) * 0.5
+            late_r = (x1 - x3 + x5 - x7) * 0.5
+            wet_l[i] = er_out_l * 0.35 + late_l * 0.65
+            wet_r[i] = er_out_r * 0.35 + late_r * 0.65
+
+        self._hp_x1_l = hx_l
+        self._hp_y1_l = hy_l
+        self._hp_x1_r = hx_r
+        self._hp_y1_r = hy_r
+        self._pre_pos = pre_pos
+        self._er_pos = er_pos
+        return wet_l, wet_r
 
 
 class StereoWidener:
-    """声场展宽器：M/S 展宽 + 低频单声道保护 + 可选房间混响。
-
-    enabled/width/room_mix 可运行时调整；width≈1 且混响关闭时零改动直通。
-    """
+    """立体声场展宽器：M/S 展宽 + 侧通道低频单声道保护 + 8×8 Hadamard FDN 混响。"""
 
     def __init__(self, fs: int, channels: int = 2,
                  width: float = 1.3,
                  hp_freq_hz: float = 250.0,
-                 room_mix: float = 0.0):
-        self.fs = fs
-        self.channels = channels
+                 room_mix: float = 0.0,
+                 room_predelay_ms: float = 18.0,
+                 room_decay: float = 0.45,
+                 room_damping: float = 0.5):
+        self.fs = int(fs)
+        self.channels = int(channels)
         self.enabled = True
         self.width = float(min(max(width, 1.0), 2.0))
         self._cur_width = self.width
@@ -128,40 +214,38 @@ class StereoWidener:
         self._hp_freq_hz = float(min(max(hp_freq_hz, 80.0), 500.0))
 
         self._side_zi = None
-        self._reverb = None
-        self._build()
+        self._mid_lp_zi = None
+        self._mid_hp_zi = None
+        self._sos_hp = None
+        self._sos_lp = None
+        if _HAS_SCIPY:
+            nyq = self.fs / 2.0
+            fc = min(self._hp_freq_hz, nyq * 0.45)
+            # LR4 互补分频（两级 2 阶 Butterworth 串联）：
+            # Mid 走 LP + HP 保持幅频 0dB 平直且与 Side 高通相位完全对齐，消除分频点相位染色
+            b2_hp = butter(2, fc / nyq, btype="high", output="sos")
+            b2_lp = butter(2, fc / nyq, btype="low", output="sos")
+            self._sos_hp = np.vstack([b2_hp, b2_hp])
+            self._sos_lp = np.vstack([b2_lp, b2_lp])
+            self._side_zi = np.zeros((self._sos_hp.shape[0], 2), dtype=np.float64)
+            self._mid_lp_zi = np.zeros((self._sos_lp.shape[0], 2), dtype=np.float64)
+            self._mid_hp_zi = np.zeros((self._sos_hp.shape[0], 2), dtype=np.float64)
 
-    def _build(self):
-        """按当前参数构建/重建内部滤波器与混响（参数变更时调用）"""
-        if not _HAS_SCIPY:
-            return
-        nyq = self.fs / 2.0
-        hp_fc = float(min(max(self._hp_freq_hz, 80.0), nyq * 0.45))
-        self._b_side, self._a_side = butter(2, hp_fc / nyq, btype="high")
-        self._side_zi = np.zeros(max(len(self._b_side), len(self._a_side)) - 1)
-        self._reverb = ([_FreeverbChannel(self.fs, 0),
-                         _FreeverbChannel(self.fs, _STEREO_SPREAD)]
-                        if self.room_mix > 0.0 else None)
-
-    # hp_freq_hz 通过属性写入，变更时自动重建
-    @property
-    def hp_freq_hz(self) -> float:
-        return self._hp_freq_hz
-
-    @hp_freq_hz.setter
-    def hp_freq_hz(self, value: float):
-        self._hp_freq_hz = float(value)
-        self._build()
+        self._reverb: _FdnReverb | None = None
+        if self.channels == 2:
+            self._reverb = _FdnReverb(
+                self.fs,
+                predelay_ms=room_predelay_ms,
+                decay=room_decay,
+                damping=room_damping,
+            )
 
     def process(self, data: np.ndarray) -> np.ndarray:
-        """处理音频块。data: shape (n, channels) float32，返回同形状数组。
-
-        非立体声、未启用、或 width≈1 且混响关闭时原样返回。
-        """
+        """处理音频块。单声道输入直接旁路；立体声按 width/room_mix 处理。"""
         if not self.enabled:
             return data
         if data.ndim < 2 or data.shape[1] != 2 or not _HAS_SCIPY:
-            return data  # 单声道/多声道不处理
+            return data
         target_w = float(min(max(self.width, 1.0), 2.0))
         target_r = float(min(max(self.room_mix, 0.0), 1.0))
         if target_w <= 1.001 and self._cur_width <= 1.001 and target_r <= 0.0 and self._cur_room_mix <= 0.0:
@@ -188,18 +272,23 @@ class StereoWidener:
         mid = (out[:, 0] + out[:, 1]) * 0.5
         side = (out[:, 0] - out[:, 1]) * 0.5
 
-        # 侧通道高通：低频保持居中
-        if target_w > 1.001 or (isinstance(w_curve, np.ndarray)):
-            side, self._side_zi = lfilter(self._b_side, self._a_side, side,
-                                          zi=self._side_zi)
-            side = side * w_curve
+        if target_w > 1.001 or isinstance(w_curve, np.ndarray):
+            # 侧通道 LR4 高通（低频单声道保护）
+            side_hp, self._side_zi = sosfilt(self._sos_hp, side, zi=self._side_zi)
+            # 仅在存在侧信号或滤波状态非零时对 Mid 做 LR4 相位对齐（纯单声道输入直通零改动）
+            if np.any(side != 0.0) or np.any(self._mid_lp_zi != 0.0) or np.any(self._mid_hp_zi != 0.0):
+                mid_lo, self._mid_lp_zi = sosfilt(self._sos_lp, mid, zi=self._mid_lp_zi)
+                mid_hi, self._mid_hp_zi = sosfilt(self._sos_hp, mid, zi=self._mid_hp_zi)
+                mid = mid_lo + mid_hi
+            side = side_hp * w_curve
             out[:, 0] = mid + side
             out[:, 1] = mid - side
 
-        # 可选房间混响：干信号全保留，湿信号按 room_mix 叠加
         if (target_r > 0.0 or isinstance(r_curve, np.ndarray)) and self._reverb is not None:
-            wet_l = self._reverb[0].process(np.ascontiguousarray(out[:, 0]))
-            wet_r = self._reverb[1].process(np.ascontiguousarray(out[:, 1]))
+            wet_l, wet_r = self._reverb.process(
+                np.ascontiguousarray(out[:, 0]),
+                np.ascontiguousarray(out[:, 1]),
+            )
             out[:, 0] += wet_l * r_curve
             out[:, 1] += wet_r * r_curve
 
@@ -209,8 +298,11 @@ class StereoWidener:
         """清空所有状态（seek 时调用）"""
         if self._side_zi is not None:
             self._side_zi[:] = 0
+        if self._mid_lp_zi is not None:
+            self._mid_lp_zi[:] = 0
+        if self._mid_hp_zi is not None:
+            self._mid_hp_zi[:] = 0
         if self._reverb is not None:
-            for ch in self._reverb:
-                ch.reset()
+            self._reverb.reset()
         self._cur_width = float(min(max(self.width, 1.0), 2.0))
         self._cur_room_mix = float(min(max(self.room_mix, 0.0), 1.0))

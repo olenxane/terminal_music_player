@@ -128,6 +128,9 @@ class Exciter:
         self._cur_mix = target_mix
 
         os_f = self.oversample
+        added_sq = 0.0
+        dry_sq = 0.0
+        added_peak = 0.0
         for ch in range(n_ch):
             x = out[:, ch]
             band, self._zi_hpf[ch] = lfilter(self._b_hpf, self._a_hpf, x, zi=self._zi_hpf[ch])
@@ -158,12 +161,37 @@ class Exciter:
                 harm = self._saturate(band)
 
             harm, self._zi_lpf[ch] = lfilter(self._b_lpf, self._a_lpf, harm, zi=self._zi_lpf[ch])
-            out[:, ch] = x_aligned + harm * mix_curve
+            added = harm * mix_curve
+            out[:, ch] = x_aligned + added
+            # 失真统计口径：实际混入的非线性新增能量 / 延迟对齐干声能量。
+            # 这不是严格 THD+N（不分离原频段基频），但足以判断激励器是否在持续制造粗糙感。
+            added_sq += float(np.sum(added * added))
+            dry_sq += float(np.sum(x_aligned * x_aligned))
+            if added.size:
+                added_peak = max(added_peak, float(np.max(np.abs(added))))
+
+        if dry_sq > 1e-12:
+            ratio_db = 10.0 * np.log10(max(added_sq / dry_sq, 1e-12))
+            self.last_nonlinear_db = float(ratio_db)
+            self.peak_nonlinear_db = max(self.peak_nonlinear_db, float(ratio_db))
+            self._nonlinear_sum_db += float(ratio_db)
+            self._nonlinear_blocks += 1
+            self.nonlinear_peak_lin = max(self.nonlinear_peak_lin, added_peak)
 
         res = out[:, 0] if single else out
         return res.astype(in_dtype, copy=False)
 
+    @property
+    def avg_nonlinear_db(self) -> float:
+        return self._nonlinear_sum_db / self._nonlinear_blocks if self._nonlinear_blocks else float("-inf")
+
     def reset(self):
-        """清空滤波器与延迟线状态（seek 时调用）"""
+        """清空滤波器、延迟线与失真统计状态（seek 时调用）"""
         self._init_states()
         self._cur_mix = float(min(max(self.mix, 0.0), 0.5))
+        self.last_nonlinear_db = float("-inf")
+        self.peak_nonlinear_db = float("-inf")
+        self.nonlinear_peak_lin = 0.0
+        self._nonlinear_sum_db = 0.0
+        self._nonlinear_blocks = 0
+

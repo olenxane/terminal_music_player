@@ -7,6 +7,7 @@ from rich.console import Group
 from rich.text import Text
 from rich.cells import cell_len
 
+from . import notice
 from .config import MarqueeConfig
 
 SPECTRUM_CHARS = " ▁▂▃▄▅▆▇█"
@@ -281,6 +282,10 @@ def _render_chain_info_line(player, theme, width: int) -> Text:
         parts.append(f"{src / 1000:g}k→{out / 1000:g}k {info.get('resampler') or 'swr'}")
     elif out > 0:
         parts.append(f"{out / 1000:g}k 直通")
+    if info.get("output_mode") == "exclusive":
+        parts.append("WASAPI独占")
+    elif info.get("exclusive_error"):
+        parts.append("独占失败→共享")
     mods = info.get("modules") or []
     parts.append("+".join(mods) if mods else "DSP关")
     preamp = info.get("eq_preamp_db")
@@ -295,14 +300,37 @@ def _render_chain_info_line(player, theme, width: int) -> Text:
         parts.append(f"平衡{info['balance']:+.1f}")
     if info.get("gapless_ready"):
         parts.append("无缝✓")
+    meters = info.get("dsp_meters") or {}
+    lim = meters.get("limiter") or {}
+    # 动态诊断只显示最需要警惕的衰减/失真指标，避免把链路行挤成调试面板；
+    # 完整 dsp_stats/dsp_meters 仍由 chain_info() 提供给测试和外部诊断。
+    if float(lim.get("peak_gr_db") or 0.0) >= 0.3:
+        parts.append(f"LIM-GR{float(lim['peak_gr_db']):.1f}dB")
+    deq = meters.get("dynamic_eq") or {}
+    if float(deq.get("peak_gr_db") or 0.0) >= 1.0:
+        parts.append(f"DEQ-GR{float(deq['peak_gr_db']):.1f}dB")
+    exc = meters.get("exciter") or {}
+    exc_nl = float(exc.get("peak_nonlinear_db") or float("-inf"))
+    if exc_nl > -35.0:
+        parts.append(f"EXC-NL{exc_nl:.0f}dB")
+    if (meters.get("output_softclip") or {}).get("saturated_samples"):
+        parts.append("软削波!")
     text = "⚙ " + " · ".join(parts)
     return Text(_fit_text(text, width), style=theme.dim)
 
 
+def _render_notice_line(theme, width: int) -> Text:
+    """提示行：始终占一行（无消息时为空行），避免出现/消失造成界面跳动"""
+    text, level = notice.current()
+    if not text:
+        return Text("")
+    style = theme.dim if level == notice.INFO else f"bold {theme.accent}"
+    return Text(_fit_text(text, width), style=style)
+
+
 def build_compact_ui(cfg, track, player, spectrum_levels, lyrics_data,
-                     playlist, spectrum_on: bool, width: int = 50,
-                     status: str = "") -> Group:
-    """构建紧凑界面（开频谱 ≤7行，关频谱 ≤3行）；status 为临时状态行（如下载结果）"""
+                     playlist, spectrum_on: bool, width: int = 50) -> Group:
+    """构建紧凑界面（开频谱 ≤8行，关频谱 ≤4行，末行恒为提示行，见 mp/notice.py）"""
     theme = cfg.theme
     pos_ms = int(player.position_sec * 1000) + cfg.lyrics.offset_ms
     title = _render_title_line(track, player, playlist, theme, width,
@@ -316,19 +344,16 @@ def build_compact_ui(cfg, track, player, spectrum_levels, lyrics_data,
     if getattr(cfg.playback, "show_chain_info", False):
         rows.append(_render_chain_info_line(player, theme, width))
 
+    notice_line = _render_notice_line(theme, width)
     if not spectrum_on or cfg.spectrum.height < 1:
-        if status:
-            rows.append(Text(_fit_text(status, width), style=theme.dim))
+        rows.append(notice_line)
         return Group(*rows)
 
     spec_text = render_spectrum(spectrum_levels, theme,
                                 height=cfg.spectrum.height, width=width,
                                 scale=cfg.spectrum.height_scale,
                                 placeholder=cfg.spectrum.zhanwei_char)
-    out_rows = list(rows) + [Text(""), spec_text]
-    if status:
-        out_rows.append(Text(_fit_text(status, width), style=theme.dim))
-    return Group(*out_rows)
+    return Group(*rows, Text(""), spec_text, notice_line)
 
 
 def build_song_selector_ui(cfg, playlist, search_str: str,
