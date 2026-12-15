@@ -92,14 +92,15 @@ class LayeredWindow:
         self.hwnd = hwnd
 
     @classmethod
-    def create(cls, width: int, height: int) -> "LayeredWindow":
+    def create(cls, width: int, height: int, x: int = 0, y: int = 0
+               ) -> "LayeredWindow":
         hinst = w.kernel32.GetModuleHandleW(None)
         _register(hinst)
         ex = (w.WS_EX_LAYERED | w.WS_EX_TRANSPARENT |
               w.WS_EX_TOOLWINDOW | w.WS_EX_NOACTIVATE)
         hwnd = w.user32.CreateWindowExW(
             ex, CLASS_NAME, None, w.WS_POPUP,
-            0, 0, width, height, 0, 0, hinst, None)
+            x, y, width, height, 0, 0, hinst, None)
         if not hwnd:
             raise OSError("CreateWindowExW 失败")
         return cls(hwnd)

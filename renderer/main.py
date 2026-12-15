@@ -100,7 +100,7 @@ def compute_metrics(cfg: Config) -> dict:
     """需求 3：窗口宽高在初始化时计算。
 
     cols="auto" → 播放器 config.yaml 的 playback.ui_width；
-    rows="auto" → 主界面行数 3 +（频谱开启时 1+height）；
+    rows="auto" → 主界面行数 3 + 恒显提示行 1 +（频谱开启时 1+height）；
     像素尺寸 = 网格 × 字体单元格（字体需与终端一致才能像素级对齐）。
     """
     ycfg = _read_player_yaml(cfg)
@@ -111,7 +111,7 @@ def compute_metrics(cfg: Config) -> dict:
     # ui_width 为 0 表示跟随终端，渲染窗口没有终端可参照，回退 80 列
     cols = w["cols"] if isinstance(w["cols"], int) else (int(wcfg_play.get("ui_width", 0) or 0) or 80)
     cols = max(30, cols)
-    rows_auto = 3
+    rows_auto = 4  # 标题/进度/歌词 + 提示行（播放器端恒占一行）
     if spec.get("enabled", True):
         rows_auto += 1 + max(1, min(5, int(spec.get("height", 4))))
 

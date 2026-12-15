@@ -68,13 +68,6 @@ class Desktop:
 
     def attach(self, hwnd: int, pos: w.RECT):
         """把 hwnd 挂载进桌面层；pos = 屏幕坐标目标矩形。"""
-        w.user32.SetWindowPos(hwnd, 0, pos.left, pos.top,
-                              pos.right - pos.left, pos.bottom - pos.top,
-                              w.SWP_NOACTIVATE)
-        pts = (w.POINT * 2)(w.POINT(pos.left, pos.top),
-                            w.POINT(pos.right, pos.bottom))
-        w.user32.MapWindowPoints(hwnd, self.parent, pts, 2)
-
         # 统一样式：必须 WS_CHILD、不能留 WS_POPUP（两个位并存时
         # GetParent/zorder 语义都会错）。SWP_FRAMECHANGED 让样式生效。
         style = w.user32.GetWindowLongW(hwnd, w.GWL_STYLE) & 0xFFFFFFFF
@@ -86,14 +79,24 @@ class Desktop:
             if not w.user32.SetParent(hwnd, self.progman):
                 print("[desktop] SetParent(progman) 失败", flush=True)
                 return
-            flags = (w.SWP_NOMOVE | w.SWP_NOSIZE | w.SWP_NOACTIVATE
-                     | w.SWP_FRAMECHANGED)
-            w.user32.SetWindowPos(hwnd, self.shell_def_view, 0, 0, 0, 0, flags)
-            self._ensure_workerw_zorder()
         else:
             if not w.user32.SetParent(hwnd, self.worker_w):
                 print("[desktop] SetParent(workerW) 失败", flush=True)
                 return
+
+        # SetParent 之后，把屏幕坐标映射到父窗口客户区坐标。
+        # 必须在 SetParent 之后做（此前 hwnd 是顶层窗，其客户区原点
+        # 会随窗口位置变化，导致 MapWindowPoints 结果出错）。
+        # 用 0 作为源 = 屏幕坐标系（HWND_DESKTOP）。
+        pts = (w.POINT * 2)(w.POINT(pos.left, pos.top),
+                            w.POINT(pos.right, pos.bottom))
+        w.user32.MapWindowPoints(0, self.parent, pts, 2)
+
+        if self.raised:
+            flags = (w.SWP_NOMOVE | w.SWP_NOSIZE | w.SWP_NOACTIVATE
+                     | w.SWP_FRAMECHANGED)
+            w.user32.SetWindowPos(hwnd, self.shell_def_view, 0, 0, 0, 0, flags)
+            self._ensure_workerw_zorder()
         w.user32.SetWindowPos(hwnd, 0, pts[0].x, pts[0].y,
                               pos.right - pos.left, pos.bottom - pos.top,
                               w.SWP_NOACTIVATE | w.SWP_NOZORDER

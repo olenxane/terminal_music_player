@@ -47,6 +47,8 @@ F_EFFECT = [
           "cover_fade"),
 ]
 F_GLOBAL = [
+    Field("显示器", "global", "monitors", True, Ctrl.Choice,
+          ["primary", "1", "2", "all"], "primary"),
     Field("帧率上限 fps", "global", "fps_cap", True, Ctrl.Num, disp_default="30"),
     Field("渲染分辨率比例", "global", "surface_scale", True, Ctrl.Num, disp_default="1.0"),
     Field("整体不透明度", "global", "opacity", True, Ctrl.Num, disp_default="1.0"),

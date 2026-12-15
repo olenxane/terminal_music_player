@@ -94,6 +94,9 @@ def _gradient_color(t: float, colors: list) -> str:
 class ConfigGUI:
     def __init__(self, cfg_path: str | None = None):
         self.cfg_path = cfg_path or _default_cfg_path()
+        # cfg_path 始终是主 config.yaml；actual_cfg_path 是当前生效的完整配置组文件
+        self.actual_cfg_path = self.cfg_path
+        self.active_group = "custom"
         self.raw = self._load_config()
 
         self.root = tk.Tk()
@@ -114,14 +117,24 @@ class ConfigGUI:
         if not os.path.exists(self.cfg_path):
             log_error(f"配置文件不存在: {self.cfg_path}")
             sys.exit(1)
+        try:
+            from mp.config_groups import load_effective_config_raw
+            data, gid, path = load_effective_config_raw(self.cfg_path)
+            self.active_group = gid
+            self.actual_cfg_path = path
+            return data
+        except Exception:
+            pass
         with open(self.cfg_path, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f)
         if not isinstance(data, dict):
             log_error("配置文件格式错误")
             sys.exit(1)
+        self.active_group = "custom"
+        self.actual_cfg_path = self.cfg_path
         return data
 
-    def _save_config(self):
+    def _collect_all(self):
         self._collect_eq()
         self._collect_theme()
         self._collect_spectrum_lyrics()
@@ -130,10 +143,16 @@ class ConfigGUI:
         self._collect_dirs()
         self._collect_online()
         self._collect_keybindings()
-        with open(self.cfg_path, "w", encoding="utf-8") as f:
+
+    def _save_config(self):
+        self._collect_all()
+        with open(self.actual_cfg_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(self.raw, f, allow_unicode=True,
                            sort_keys=False, default_flow_style=False)
-        messagebox.showinfo("保存成功", f"配置已写入 {self.cfg_path}\n播放器中按 r 键热重载。")
+        messagebox.showinfo(
+            "保存成功",
+            f"配置已写入配置组「{self.active_group}」\n{self.actual_cfg_path}\n播放器中按 r 键热重载。",
+        )
 
     # ---------- UI 构建 ----------
     def _build_ui(self):
@@ -141,6 +160,7 @@ class ConfigGUI:
         notebook.pack(fill="both", expand=True, padx=8, pady=8)
 
         self._build_eq_tab(notebook)
+        self._build_group_tab(notebook)
         self._build_theme_tab(notebook)
         self._build_spectrum_tab(notebook)
         self._build_dsp_tab(notebook)
@@ -153,6 +173,139 @@ class ConfigGUI:
         btn_frame.pack(fill="x", padx=8, pady=(0, 8))
         ttk.Button(btn_frame, text="保存配置", command=self._save_config).pack(side="right", padx=4)
         ttk.Button(btn_frame, text="取消", command=self.root.destroy).pack(side="right", padx=4)
+
+    # --- 配置组 Tab ---
+    def _group_display(self, gid: str, name: str) -> str:
+        return f"{name} [{gid}]"
+
+    def _group_id_from_display(self, text: str) -> str:
+        import re as _re
+        m = _re.search(r"\[([a-z0-9_-]+)\]\s*$", text or "")
+        return m.group(1) if m else str(text or "").strip().lower()
+
+    def _refresh_group_values(self, select_id: str | None = None):
+        try:
+            from mp.config_groups import list_config_groups
+            groups = list_config_groups(self.cfg_path)
+        except Exception:
+            groups = []
+        self._config_groups = groups
+        displays = [self._group_display(g["id"], g.get("name", g["id"])) for g in groups]
+        self._group_cb["values"] = displays
+        want = select_id or self.active_group
+        for disp, g in zip(displays, groups):
+            if g["id"] == want:
+                self._group_var.set(disp)
+                break
+        self._group_info.config(
+            text=f"当前配置组：{self.active_group} · 实际文件：{os.path.basename(self.actual_cfg_path)}"
+        )
+
+    def _build_group_tab(self, notebook: ttk.Notebook):
+        frame = ttk.Frame(notebook)
+        notebook.add(frame, text="配置组")
+
+        top = ttk.LabelFrame(frame, text="完整配置组（每组是一整份配置；播放器按 r 热重载后生效）")
+        top.pack(fill="x", padx=8, pady=8)
+        ttk.Label(top, text="当前/待切换:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
+        self._group_var = tk.StringVar()
+        self._group_cb = ttk.Combobox(top, textvariable=self._group_var, state="readonly", width=38)
+        self._group_cb.grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Button(top, text="切换到此组", command=self._switch_group).grid(row=0, column=2, padx=4)
+        ttk.Button(top, text="刷新列表", command=self._refresh_group_values).grid(row=0, column=3, padx=4)
+        self._group_info = ttk.Label(top, text="", font=("", 8), wraplength=620, justify="left")
+        self._group_info.grid(row=1, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 4))
+
+        ops = ttk.LabelFrame(frame, text="配置组操作")
+        ops.pack(fill="x", padx=8, pady=4)
+        ttk.Button(ops, text="当前设置另存为新组", command=self._save_group_as).pack(side="left", padx=4, pady=6)
+        ttk.Button(ops, text="删除所选自定义组", command=self._delete_group).pack(side="left", padx=4)
+        ttk.Button(ops, text="重置所选内置组", command=self._reset_builtin_group).pack(side="left", padx=4)
+        ttk.Label(
+            ops,
+            text="说明：GUI 底部“保存配置”写入当前配置组文件；主 config.yaml 只保存当前组指针。",
+            font=("", 8), wraplength=560, justify="left",
+        ).pack(side="left", padx=10)
+        self._refresh_group_values()
+
+    def _reload_gui_config(self):
+        """切换/重置配置组后重建整个窗口，确保所有页签都加载新组完整配置。"""
+        self.raw = self._load_config()
+        for child in self.root.winfo_children():
+            child.destroy()
+        self._build_ui()
+
+    def _switch_group(self):
+        gid = self._group_id_from_display(self._group_var.get())
+        if not gid or gid == self.active_group:
+            return
+        if not messagebox.askyesno("切换配置组", f"切换到配置组「{gid}」？\n未保存的界面修改将丢弃。"):
+            return
+        try:
+            from mp.config_groups import set_active_config_group
+            set_active_config_group(self.cfg_path, gid)
+        except Exception as e:
+            messagebox.showerror("切换失败", str(e))
+            return
+        self.active_group = gid
+        self._reload_gui_config()
+
+    def _save_group_as(self):
+        self._collect_all()
+        gid = simpledialog.askstring(
+            "另存配置组",
+            "新配置组 ID（小写字母/数字/_/-，例如 my_hifi）:",
+            parent=self.root,
+        )
+        if not gid:
+            return
+        gid = gid.strip().lower()
+        name = simpledialog.askstring("另存配置组", "显示名称（可中文）:", parent=self.root) or gid
+        try:
+            from mp.config_groups import save_config_group_as, set_active_config_group
+            path = save_config_group_as(self.cfg_path, self.raw, gid, name=name)
+            if messagebox.askyesno("已保存", f"已保存为 {path}\n是否立即切换到该配置组？"):
+                set_active_config_group(self.cfg_path, gid)
+                self.active_group = gid
+                self._reload_gui_config()
+            else:
+                self._refresh_group_values(select_id=gid)
+        except Exception as e:
+            messagebox.showerror("保存失败", str(e))
+
+    def _delete_group(self):
+        gid = self._group_id_from_display(self._group_var.get())
+        if not gid:
+            return
+        if gid == self.active_group:
+            messagebox.showwarning("不能删除", "不能删除当前正在使用的配置组。")
+            return
+        if not messagebox.askyesno("删除配置组", f"确定删除配置组「{gid}」？此操作不可撤销。"):
+            return
+        try:
+            from mp.config_groups import delete_config_group
+            delete_config_group(self.cfg_path, gid)
+            self._refresh_group_values(select_id=self.active_group)
+        except Exception as e:
+            messagebox.showerror("删除失败", str(e))
+
+    def _reset_builtin_group(self):
+        gid = self._group_id_from_display(self._group_var.get())
+        if not gid:
+            return
+        if not messagebox.askyesno("重置内置组", f"用当前主配置模板重新生成内置组「{gid}」？\n该组内手动修改会丢失。"):
+            return
+        try:
+            from mp.config_groups import reset_builtin_group
+            base = yaml.safe_load(open(self.cfg_path, "r", encoding="utf-8")) or {}
+            base.pop("active_config_group", None)
+            reset_builtin_group(self.cfg_path, gid, base)
+            if gid == self.active_group:
+                self._reload_gui_config()
+            else:
+                self._refresh_group_values(select_id=gid)
+        except Exception as e:
+            messagebox.showerror("重置失败", str(e))
 
     # --- 均衡器 Tab ---
     def _build_eq_tab(self, notebook: ttk.Notebook):
@@ -195,6 +348,35 @@ class ConfigGUI:
             side="left", padx=4, fill="x", expand=True)
         ttk.Button(extra, text="浏览…", command=self._pick_autoeq_file).pack(side="left")
         ttk.Label(extra, text="预设存在时覆盖频段/Q/前级，按 r 热重载生效",
+                  font=("", 8)).pack(side="left", padx=4)
+
+        # 内置 AutoEq 耳机型号库选择行
+        model_row = ttk.Frame(frame)
+        model_row.pack(fill="x", padx=8, pady=(2, 2))
+        ttk.Label(model_row, text="内置耳机库 (AutoEq):").pack(side="left")
+        self._autoeq_model_map: dict[str, str] = {}
+        model_labels: list[str] = [""]
+        try:
+            from mp.autoeq_db import get_autoeq_db
+            for p in get_autoeq_db().list_all():
+                label = f"{p.name} [{p.brand}]"
+                self._autoeq_model_map[label] = p.id
+                self._autoeq_model_map[p.id] = label
+                model_labels.append(label)
+        except Exception:
+            pass
+        cur_model = str(eq_raw.get("autoeq_model", "") or "")
+        cur_label = self._autoeq_model_map.get(cur_model, cur_model)
+        self._eq_autoeq_model = tk.StringVar(value=cur_label)
+        self._eq_autoeq_combo = ttk.Combobox(
+            model_row, textvariable=self._eq_autoeq_model,
+            values=model_labels, width=36)
+        self._eq_autoeq_combo.pack(side="left", padx=4)
+        ttk.Button(model_row, text="自动匹配设备",
+                   command=self._auto_match_autoeq).pack(side="left", padx=2)
+        ttk.Button(model_row, text="清空",
+                   command=lambda: self._eq_autoeq_model.set("")).pack(side="left", padx=2)
+        ttk.Label(model_row, text="可输入型号关键词搜索；外部文件为空时生效",
                   font=("", 8)).pack(side="left", padx=4)
 
         bands_frame = ttk.Frame(frame)
@@ -301,6 +483,24 @@ class ConfigGUI:
         if path:
             self._eq_autoeq_file.set(path)
 
+    def _auto_match_autoeq(self):
+        """按当前系统默认输出设备名称自动匹配内置 AutoEq 耳机预设"""
+        try:
+            from mp.autoeq_db import get_autoeq_db
+            from mp.device_profiles import query_default_output_device_name
+            dev = (self._out_device.get().strip()
+                   if hasattr(self, "_out_device") else "") or query_default_output_device_name()
+            matched = get_autoeq_db().match_device_name(dev)
+            if matched is None:
+                messagebox.showinfo("自动匹配", f"当前设备「{dev or '未知'}」未在内置耳机库中找到匹配型号。")
+                return
+            label = self._autoeq_model_map.get(matched.id, matched.id)
+            self._eq_autoeq_model.set(label)
+            self._eq_autoeq_file.set("")
+            messagebox.showinfo("自动匹配成功", f"已为「{dev}」匹配预设：{matched.name}")
+        except Exception as e:
+            messagebox.showwarning("自动匹配失败", str(e))
+
     def _collect_eq(self):
         eq = self.raw.setdefault("equalizer", {})
         eq["enabled"] = self._eq_enabled_var.get()
@@ -314,6 +514,8 @@ class ConfigGUI:
         eq["q_values"] = q_values
         eq["preamp_db"] = round(float(self._eq_preamp.get()), 2)
         eq["autoeq_file"] = self._eq_autoeq_file.get().strip()
+        model_val = self._eq_autoeq_model.get().strip()
+        eq["autoeq_model"] = self._autoeq_model_map.get(model_val, model_val)
 
     # --- 主题 Tab ---
     def _build_theme_tab(self, notebook: ttk.Notebook):
@@ -650,9 +852,48 @@ class ConfigGUI:
 
     # --- 音质增强 DSP Tab ---
     def _build_dsp_tab(self, notebook: ttk.Notebook):
-        frame = ttk.Frame(notebook)
-        notebook.add(frame, text="音质增强")
+        outer = ttk.Frame(notebook)
+        notebook.add(outer, text="音质增强")
+        canvas = tk.Canvas(outer, highlightthickness=0)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        frame = ttk.Frame(canvas)
+        frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        win_id = canvas.create_window((0, 0), window=frame, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
         dsp = self.raw.get("dsp", {})
+
+        # ---- 场景互斥预设 & 内容感知自适应调音 ----
+        scene_box = ttk.LabelFrame(frame, text="智能场景预设 & 内容感知自适应调音")
+        scene_box.pack(fill="x", padx=8, pady=4)
+        ttk.Label(scene_box, text="场景互斥预设:").grid(row=0, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_scene = tk.StringVar(value=str(dsp.get("scene", "custom") or "custom"))
+        scene_cb = ttk.Combobox(
+            scene_box, textvariable=self._dsp_scene, state="readonly", width=18,
+            values=("custom", "hifi_direct", "master_hd", "clear_vocal", "spatial_cinema", "night_warm"),
+        )
+        scene_cb.grid(row=0, column=1, sticky="w", padx=4)
+        scene_cb.bind("<<ComboboxSelected>>", self._on_dsp_scene_selected)
+        ttk.Label(
+            scene_box,
+            text="hifi_direct=直通 / master_hd=母带 / clear_vocal=人声 / spatial_cinema=空间 / night_warm=深夜",
+            font=("", 8),
+        ).grid(row=0, column=2, sticky="w", padx=4)
+        at_cfg = dsp.get("auto_tune", {}) or {}
+        self._dsp_autotune_enabled = tk.BooleanVar(value=bool(at_cfg.get("enabled", False)))
+        ttk.Checkbutton(
+            scene_box,
+            text="启用内容感知自适应调音（按单曲明暗/低频/动态/声场自动微调 DSP）",
+            variable=self._dsp_autotune_enabled,
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=4, pady=2)
+        ttk.Label(scene_box, text="自适应强度 (0~1):").grid(row=2, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_autotune_strength = tk.DoubleVar(value=float(at_cfg.get("strength", 0.6)))
+        ttk.Spinbox(
+            scene_box, from_=0.0, to=1.0, increment=0.1,
+            textvariable=self._dsp_autotune_strength, width=8,
+        ).grid(row=2, column=1, sticky="w", padx=4)
 
         # ---- 响度均衡 ----
         loud = ttk.LabelFrame(frame, text="响度均衡 (LUFS)")
@@ -692,8 +933,8 @@ class ConfigGUI:
         ttk.Checkbutton(vbe, text="启用虚拟低音", variable=self._dsp_vbe_enabled).grid(
             row=0, column=0, sticky="w", padx=4, pady=2)
         ttk.Label(vbe, text="谐波混合增益 (dB):").grid(row=1, column=0, sticky="w", padx=4, pady=2)
-        self._dsp_vbe_gain = tk.DoubleVar(value=dsp.get("vbe", {}).get("gain_db", -3.0))
-        ttk.Spinbox(vbe, from_=-6, to=3, increment=0.5,
+        self._dsp_vbe_gain = tk.DoubleVar(value=dsp.get("vbe", {}).get("gain_db", -9.0))
+        ttk.Spinbox(vbe, from_=-18, to=3, increment=0.5,
                     textvariable=self._dsp_vbe_gain, width=8).grid(
             row=1, column=1, sticky="w")
 
@@ -727,9 +968,109 @@ class ConfigGUI:
             row=1, column=1, sticky="w")
         ttk.Label(exc, text="混合比例 (0~0.5):").grid(row=2, column=0, sticky="w", padx=4, pady=2)
         self._dsp_exc_mix = tk.DoubleVar(value=dsp.get("exciter", {}).get("mix", 0.15))
-        ttk.Spinbox(exc, from_=0.0, to=0.5, increment=0.05,
+        ttk.Spinbox(exc, from_=0.0, to=0.5, increment=0.01,
                     textvariable=self._dsp_exc_mix, width=8).grid(
             row=2, column=1, sticky="w")
+        ttk.Label(exc, text="饱和驱动 Drive:").grid(row=3, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_exc_drive = tk.DoubleVar(value=float(dsp.get("exciter", {}).get("drive", 2.0)))
+        ttk.Spinbox(exc, from_=0.5, to=4.0, increment=0.1,
+                    textvariable=self._dsp_exc_drive, width=8).grid(
+            row=3, column=1, sticky="w")
+        ttk.Label(exc, text="越低越干净；内容自适应会同时收敛 mix/drive",
+                  font=("", 8)).grid(row=3, column=2, sticky="w", padx=4)
+
+        # ---- 频谱截断检测 + SBR 高频重建 ----
+        sbr_cfg = dsp.get("sbr", {}) or {}
+        sbr_box = ttk.LabelFrame(frame, text="频谱截断检测 + SBR 高频重建（有损音源找回空气感）")
+        sbr_box.pack(fill="x", padx=8, pady=4)
+        self._dsp_sbr_enabled = tk.BooleanVar(value=bool(sbr_cfg.get("enabled", False)))
+        ttk.Checkbutton(sbr_box, text="启用 SBR（无损音源自动旁路，仅对检测到高频断崖的曲目介入）",
+                        variable=self._dsp_sbr_enabled).grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=4, pady=2)
+        ttk.Label(sbr_box, text="重建混合量 (0~0.6):").grid(row=1, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_sbr_mix = tk.DoubleVar(value=float(sbr_cfg.get("mix", 0.25)))
+        ttk.Spinbox(sbr_box, from_=0.0, to=0.6, increment=0.05,
+                    textvariable=self._dsp_sbr_mix, width=8).grid(row=1, column=1, sticky="w")
+        self._dsp_sbr_auto = tk.BooleanVar(value=bool(sbr_cfg.get("auto_detect", True)))
+        ttk.Checkbutton(sbr_box, text="自动检测截断频率", variable=self._dsp_sbr_auto).grid(
+            row=2, column=0, sticky="w", padx=4, pady=2)
+        ttk.Label(sbr_box, text="手动截断频率 (Hz):").grid(row=3, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_sbr_cutoff = tk.DoubleVar(value=float(sbr_cfg.get("manual_cutoff_hz", 15500.0)))
+        ttk.Spinbox(sbr_box, from_=10000, to=18500, increment=500,
+                    textvariable=self._dsp_sbr_cutoff, width=8).grid(row=3, column=1, sticky="w")
+
+        # ---- 动态 EQ（De-esser） ----
+        deq_cfg = dsp.get("dynamic_eq", {}) or {}
+        deq_box = ttk.LabelFrame(frame, text="动态 EQ（齿音抑制 De-esser + 低频动态托举）")
+        deq_box.pack(fill="x", padx=8, pady=4)
+        self._dsp_deq_enabled = tk.BooleanVar(value=bool(deq_cfg.get("enabled", False)))
+        ttk.Checkbutton(deq_box, text="启用动态 EQ（仅在齿音超阈值时衰减，其余零染色）",
+                        variable=self._dsp_deq_enabled).grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=4, pady=2)
+        ttk.Label(deq_box, text="齿音中心频率 (Hz):").grid(row=1, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_deq_freq = tk.DoubleVar(value=float(deq_cfg.get("deess_freq_hz", 6500.0)))
+        ttk.Spinbox(deq_box, from_=3500, to=10000, increment=250,
+                    textvariable=self._dsp_deq_freq, width=8).grid(row=1, column=1, sticky="w")
+        ttk.Label(deq_box, text="触发阈值 (dB):").grid(row=2, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_deq_thresh = tk.DoubleVar(value=float(deq_cfg.get("deess_threshold_db", -24.0)))
+        ttk.Spinbox(deq_box, from_=-48, to=-6, increment=1,
+                    textvariable=self._dsp_deq_thresh, width=8).grid(row=2, column=1, sticky="w")
+        ttk.Label(deq_box, text="最大衰减 (dB):").grid(row=3, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_deq_cut = tk.DoubleVar(value=float(deq_cfg.get("deess_max_cut_db", 6.0)))
+        ttk.Spinbox(deq_box, from_=0, to=12, increment=0.5,
+                    textvariable=self._dsp_deq_cut, width=8).grid(row=3, column=1, sticky="w")
+        ttk.Label(deq_box, text="低频鼓点托举 (dB):").grid(row=4, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_deq_bass = tk.DoubleVar(value=float(deq_cfg.get("bass_punch_db", 0.0)))
+        ttk.Spinbox(deq_box, from_=0, to=4, increment=0.5,
+                    textvariable=self._dsp_deq_bass, width=8).grid(row=4, column=1, sticky="w")
+        ttk.Label(deq_box, text="相对频谱门限 (dB):").grid(row=5, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_deq_ratio = tk.DoubleVar(value=float(deq_cfg.get("deess_ratio_threshold_db", 6.0)))
+        ttk.Spinbox(deq_box, from_=0, to=18, increment=0.5,
+                    textvariable=self._dsp_deq_ratio, width=8).grid(row=5, column=1, sticky="w")
+        ttk.Label(deq_box, text="0=旧版纯绝对电平；>0 可保留正常镲片/空气感",
+                  font=("", 8)).grid(row=5, column=2, sticky="w", padx=4)
+
+        # ---- 瞬态整形 ----
+        trn_cfg = dsp.get("transient", {}) or {}
+        trn_box = ttk.LabelFrame(frame, text="瞬态整形 (Transient Shaper：鼓点弹性 / 尾音延展)")
+        trn_box.pack(fill="x", padx=8, pady=4)
+        self._dsp_trn_enabled = tk.BooleanVar(value=bool(trn_cfg.get("enabled", False)))
+        ttk.Checkbutton(trn_box, text="启用瞬态整形", variable=self._dsp_trn_enabled).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=4, pady=2)
+        ttk.Label(trn_box, text="起音 Attack (dB):").grid(row=1, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_trn_attack = tk.DoubleVar(value=float(trn_cfg.get("attack_db", 1.5)))
+        ttk.Spinbox(trn_box, from_=-6, to=6, increment=0.5,
+                    textvariable=self._dsp_trn_attack, width=8).grid(row=1, column=1, sticky="w")
+        ttk.Label(trn_box, text="延音 Sustain (dB):").grid(row=2, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_trn_sustain = tk.DoubleVar(value=float(trn_cfg.get("sustain_db", 0.0)))
+        ttk.Spinbox(trn_box, from_=-6, to=6, increment=0.5,
+                    textvariable=self._dsp_trn_sustain, width=8).grid(row=2, column=1, sticky="w")
+
+        # ---- 3 段多段动态处理 (Multiband Dynamics) ----
+        mb_cfg = dsp.get("multiband", {}) or {}
+        mb = ttk.LabelFrame(frame, text="3 段多段动态处理 (臻品母带 / 清亮人声 / 弹性低音)")
+        mb.pack(fill="x", padx=8, pady=4)
+        self._dsp_mb_enabled = tk.BooleanVar(value=mb_cfg.get("enabled", False))
+        ttk.Checkbutton(mb, text="启用多段动态（LR4 三段分频：低音收紧弹性 + 人声靠前 + 高频去齿音）",
+                        variable=self._dsp_mb_enabled).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=4, pady=2)
+        ttk.Label(mb, text="听感预设:").grid(row=1, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_mb_preset = tk.StringVar(value=mb_cfg.get("preset", "master_hd"))
+        ttk.Combobox(mb, textvariable=self._dsp_mb_preset, state="readonly", width=16,
+                     values=("master_hd", "clear_vocal", "deep_bass", "transparent_hd")).grid(
+            row=1, column=1, sticky="w", padx=4)
+        ttk.Label(mb, text="低/中分频点 (Hz):").grid(row=2, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_mb_low = tk.DoubleVar(value=mb_cfg.get("low_hz", 180.0))
+        ttk.Spinbox(mb, from_=60, to=500, increment=10,
+                    textvariable=self._dsp_mb_low, width=8).grid(row=2, column=1, sticky="w")
+        ttk.Label(mb, text="中/高分频点 (Hz):").grid(row=3, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_mb_high = tk.DoubleVar(value=mb_cfg.get("high_hz", 3500.0))
+        ttk.Spinbox(mb, from_=1200, to=8000, increment=100,
+                    textvariable=self._dsp_mb_high, width=8).grid(row=3, column=1, sticky="w")
+        ttk.Label(mb, text="干湿混合 (0~1):").grid(row=4, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_mb_mix = tk.DoubleVar(value=mb_cfg.get("mix", 1.0))
+        ttk.Spinbox(mb, from_=0.0, to=1.0, increment=0.05,
+                    textvariable=self._dsp_mb_mix, width=8).grid(row=4, column=1, sticky="w")
 
         # ---- 声场展宽器 ----
         wid = ttk.LabelFrame(frame, text="声场展宽器 (Stereo Widener)")
@@ -752,13 +1093,178 @@ class ConfigGUI:
         ttk.Spinbox(wid, from_=0.0, to=1.0, increment=0.02,
                     textvariable=self._dsp_wid_room, width=8).grid(
             row=3, column=1, sticky="w")
+        ttk.Label(wid, text="混响预延迟 (ms):").grid(row=4, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_wid_predelay = tk.DoubleVar(value=dsp.get("widener", {}).get("room_predelay_ms", 18.0))
+        ttk.Spinbox(wid, from_=0.0, to=80.0, increment=2.0,
+                    textvariable=self._dsp_wid_predelay, width=8).grid(
+            row=4, column=1, sticky="w")
+        ttk.Label(wid, text="混响衰减 (0~1):").grid(row=5, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_wid_decay = tk.DoubleVar(value=dsp.get("widener", {}).get("room_decay", 0.45))
+        ttk.Spinbox(wid, from_=0.0, to=1.0, increment=0.05,
+                    textvariable=self._dsp_wid_decay, width=8).grid(
+            row=5, column=1, sticky="w")
+        ttk.Label(wid, text="高频阻尼 (0.05~0.92):").grid(row=6, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_wid_damp = tk.DoubleVar(value=dsp.get("widener", {}).get("room_damping", 0.5))
+        ttk.Spinbox(wid, from_=0.05, to=0.92, increment=0.05,
+                    textvariable=self._dsp_wid_damp, width=8).grid(
+            row=6, column=1, sticky="w")
+
+        # ---- FFT 分段卷积引擎 ----
+        cv_cfg = dsp.get("convolver", {}) or {}
+        cv = ttk.LabelFrame(frame, text="FFT 分段卷积引擎 (Convolver)")
+        cv.pack(fill="x", padx=8, pady=4)
+        self._dsp_cv_enabled = tk.BooleanVar(value=cv_cfg.get("enabled", False))
+        ttk.Checkbutton(cv, text="启用卷积器（内置预设 / AutoEq FIR / 音乐厅 IR / HRTF）",
+                        variable=self._dsp_cv_enabled).grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=4, pady=2)
+
+        # 内置目录 assets/ir 自动识别下拉预设
+        from mp.convolver import list_builtin_irs
+        self._builtin_ir_map = {name: rel for name, rel in list_builtin_irs()}
+        ttk.Label(cv, text="内置预设 (assets/ir):").grid(row=1, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_cv_preset = tk.StringVar(value="")
+        preset_cb = ttk.Combobox(
+            cv, textvariable=self._dsp_cv_preset, state="readonly",
+            width=34, values=tuple(self._builtin_ir_map.keys()),
+        )
+        preset_cb.grid(row=1, column=1, sticky="ew", padx=4, pady=2)
+        preset_cb.bind("<<ComboboxSelected>>", self._on_convolver_preset_selected)
+
+        ttk.Label(cv, text="脉冲响应 WAV:").grid(row=2, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_cv_path = tk.StringVar(value=cv_cfg.get("ir_path", ""))
+        ttk.Entry(cv, textvariable=self._dsp_cv_path, width=36).grid(
+            row=2, column=1, sticky="ew", padx=4)
+        ttk.Button(cv, text="浏览...", command=self._browse_convolver_ir).grid(
+            row=2, column=2, padx=4)
+        ttk.Label(cv, text="干湿混合 (0~1):").grid(row=3, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_cv_mix = tk.DoubleVar(value=cv_cfg.get("mix", 1.0))
+        ttk.Spinbox(cv, from_=0.0, to=1.0, increment=0.05,
+                    textvariable=self._dsp_cv_mix, width=8).grid(
+            row=3, column=1, sticky="w")
+        ttk.Label(cv, text="增益微调 (dB):").grid(row=4, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_cv_gain = tk.DoubleVar(value=cv_cfg.get("gain_db", 0.0))
+        ttk.Spinbox(cv, from_=-24.0, to=24.0, increment=0.5,
+                    textvariable=self._dsp_cv_gain, width=8).grid(
+            row=4, column=1, sticky="w")
+        self._dsp_cv_norm = tk.BooleanVar(value=cv_cfg.get("auto_normalize", True))
+        ttk.Checkbutton(cv, text="自动能量归一化（防不同 IR 爆音）",
+                        variable=self._dsp_cv_norm).grid(
+            row=5, column=0, columnspan=2, sticky="w", padx=4, pady=2)
+
+        # ---- 耳机交叉馈送 (Crossfeed) ----
+        cf_cfg = dsp.get("crossfeed", {}) or {}
+        cf = ttk.LabelFrame(frame, text="耳机交叉馈送 (Crossfeed BS2B + ITD)")
+        cf.pack(fill="x", padx=8, pady=4)
+        self._dsp_cf_enabled = tk.BooleanVar(value=cf_cfg.get("enabled", False))
+        ttk.Checkbutton(cf, text="启用耳机交叉馈送（缓解头中效应）",
+                        variable=self._dsp_cf_enabled).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=4, pady=2)
+        ttk.Label(cf, text="截止频率 (Hz):").grid(row=1, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_cf_fcut = tk.DoubleVar(value=cf_cfg.get("fcut_hz", 700.0))
+        ttk.Spinbox(cf, from_=300.0, to=2000.0, increment=50.0,
+                    textvariable=self._dsp_cf_fcut, width=8).grid(
+            row=1, column=1, sticky="w")
+        ttk.Label(cf, text="串音衰减 (dB):").grid(row=2, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_cf_feed = tk.DoubleVar(value=cf_cfg.get("feed_db", 4.5))
+        ttk.Spinbox(cf, from_=1.0, to=15.0, increment=0.5,
+                    textvariable=self._dsp_cf_feed, width=8).grid(
+            row=2, column=1, sticky="w")
+        ttk.Label(cf, text="双耳延迟 ITD (ms):").grid(row=3, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_cf_itd = tk.DoubleVar(value=cf_cfg.get("itd_ms", 0.25))
+        ttk.Spinbox(cf, from_=0.0, to=1.0, increment=0.05,
+                    textvariable=self._dsp_cf_itd, width=8).grid(
+            row=3, column=1, sticky="w")
+
+        # ---- ISO 226 等响度动态补偿 ----
+        al_cfg = dsp.get("adaptive_loudness", {}) or {}
+        al = ttk.LabelFrame(frame, text="ISO 226 等响度动态补偿 (Adaptive Loudness)")
+        al.pack(fill="x", padx=8, pady=4)
+        self._dsp_al_enabled = tk.BooleanVar(value=al_cfg.get("enabled", False))
+        ttk.Checkbutton(al, text="启用等响度补偿（小音量自动补低高频，满幅自动归零）",
+                        variable=self._dsp_al_enabled).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=4, pady=2)
+        ttk.Label(al, text="参考满幅音量 (0.2~1):").grid(row=1, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_al_ref = tk.DoubleVar(value=al_cfg.get("ref_volume", 0.85))
+        ttk.Spinbox(al, from_=0.2, to=1.0, increment=0.05,
+                    textvariable=self._dsp_al_ref, width=8).grid(
+            row=1, column=1, sticky="w")
+        ttk.Label(al, text="最大低频补偿 (dB):").grid(row=2, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_al_bass = tk.DoubleVar(value=al_cfg.get("max_bass_db", 7.5))
+        ttk.Spinbox(al, from_=0.0, to=12.0, increment=0.5,
+                    textvariable=self._dsp_al_bass, width=8).grid(
+            row=2, column=1, sticky="w")
+        ttk.Label(al, text="最大高频补偿 (dB):").grid(row=3, column=0, sticky="w", padx=4, pady=2)
+        self._dsp_al_treble = tk.DoubleVar(value=al_cfg.get("max_treble_db", 3.0))
+        ttk.Spinbox(al, from_=0.0, to=6.0, increment=0.5,
+                    textvariable=self._dsp_al_treble, width=8).grid(
+            row=3, column=1, sticky="w")
 
         ttk.Label(frame, text="提示: 各模块独立开关，全部关闭时为纯净输出。"
                               "处理顺序 (dsp.chain) 请在 config.yaml 中编辑；保存后按 r 热重载。",
                   foreground="#888").pack(anchor="w", padx=8, pady=4)
 
+    def _on_convolver_preset_selected(self, _event=None):
+        name = self._dsp_cv_preset.get()
+        rel = getattr(self, "_builtin_ir_map", {}).get(name, "")
+        if rel:
+            self._dsp_cv_path.set(rel)
+            # FIR 音色预设默认 100% 湿声，空间混响预设默认 25% 湿声
+            if name.startswith(("01_", "02_")):
+                self._dsp_cv_mix.set(1.0)
+            else:
+                self._dsp_cv_mix.set(0.25)
+
+    def _browse_convolver_ir(self):
+        path = filedialog.askopenfilename(
+            title="选择脉冲响应 WAV 文件",
+            filetypes=[("WAV 脉冲响应", "*.wav"), ("所有文件", "*.*")],
+        )
+        if path:
+            self._dsp_cv_path.set(path)
+
+    def _on_dsp_scene_selected(self, _event=None):
+        """选择场景互斥预设后，将互斥开关与参数立即同步到界面控件。"""
+        scene_id = self._dsp_scene.get()
+        if scene_id == "custom":
+            return
+        try:
+            from mp.dsp_presets import apply_scene_preset_to_raw
+            patched = apply_scene_preset_to_raw(self.raw.get("dsp", {}), scene_id)
+            self._dsp_vbe_enabled.set(bool(patched.get("vbe", {}).get("enabled", False)))
+            if "gain_db" in patched.get("vbe", {}):
+                self._dsp_vbe_gain.set(float(patched["vbe"]["gain_db"]))
+            self._dsp_exc_enabled.set(bool(patched.get("exciter", {}).get("enabled", False)))
+            if "freq_hz" in patched.get("exciter", {}):
+                self._dsp_exc_freq.set(float(patched["exciter"]["freq_hz"]))
+            if "mix" in patched.get("exciter", {}):
+                self._dsp_exc_mix.set(float(patched["exciter"]["mix"]))
+            self._dsp_mb_enabled.set(bool(patched.get("multiband", {}).get("enabled", False)))
+            if "preset" in patched.get("multiband", {}):
+                self._dsp_mb_preset.set(str(patched["multiband"]["preset"]))
+            if "mix" in patched.get("multiband", {}):
+                self._dsp_mb_mix.set(float(patched["multiband"]["mix"]))
+            self._dsp_wid_enabled.set(bool(patched.get("widener", {}).get("enabled", False)))
+            if "width" in patched.get("widener", {}):
+                self._dsp_wid_width.set(float(patched["widener"]["width"]))
+            if "room_mix" in patched.get("widener", {}):
+                self._dsp_wid_room.set(float(patched["widener"]["room_mix"]))
+            self._dsp_cv_enabled.set(bool(patched.get("convolver", {}).get("enabled", False)))
+            if "ir_path" in patched.get("convolver", {}):
+                self._dsp_cv_path.set(str(patched["convolver"]["ir_path"]))
+            if "mix" in patched.get("convolver", {}):
+                self._dsp_cv_mix.set(float(patched["convolver"]["mix"]))
+            self._dsp_cf_enabled.set(bool(patched.get("crossfeed", {}).get("enabled", False)))
+            self._dsp_al_enabled.set(bool(patched.get("adaptive_loudness", {}).get("enabled", False)))
+            self._dsp_lim_enabled.set(bool(patched.get("limiter", {}).get("enabled", True)))
+        except Exception:
+            pass
+
     def _collect_dsp(self):
         dsp = self.raw.setdefault("dsp", {})
+        dsp["scene"] = self._dsp_scene.get() or "custom"
+        at = dsp.setdefault("auto_tune", {})
+        at["enabled"] = bool(self._dsp_autotune_enabled.get())
+        at["strength"] = round(float(self._dsp_autotune_strength.get()), 2)
         dsp.setdefault("loudness", {})["enabled"] = self._dsp_loud_enabled.get()
         dsp["loudness"]["target_lufs"] = self._dsp_loud_target.get()
         dsp["loudness"]["source"] = self._dsp_loud_source.get()
@@ -773,11 +1279,76 @@ class ConfigGUI:
         exc["enabled"] = self._dsp_exc_enabled.get()
         exc["freq_hz"] = self._dsp_exc_freq.get()
         exc["mix"] = round(self._dsp_exc_mix.get(), 3)
+        exc["drive"] = round(float(self._dsp_exc_drive.get()), 2)
+        mb = dsp.setdefault("multiband", {})
+        mb["enabled"] = self._dsp_mb_enabled.get()
+        mb["preset"] = self._dsp_mb_preset.get() or "master_hd"
+        mb["low_hz"] = self._dsp_mb_low.get()
+        mb["high_hz"] = self._dsp_mb_high.get()
+        mb["mix"] = round(self._dsp_mb_mix.get(), 2)
+
         wid = dsp.setdefault("widener", {})
         wid["enabled"] = self._dsp_wid_enabled.get()
         wid["width"] = round(self._dsp_wid_width.get(), 2)
         wid["hp_freq_hz"] = self._dsp_wid_hp.get()
         wid["room_mix"] = round(self._dsp_wid_room.get(), 3)
+        wid["room_predelay_ms"] = round(self._dsp_wid_predelay.get(), 1)
+        wid["room_decay"] = round(self._dsp_wid_decay.get(), 2)
+        wid["room_damping"] = round(self._dsp_wid_damp.get(), 2)
+
+        cv = dsp.setdefault("convolver", {})
+        cv["enabled"] = self._dsp_cv_enabled.get()
+        cv["ir_path"] = self._dsp_cv_path.get().strip()
+        cv["mix"] = round(self._dsp_cv_mix.get(), 3)
+        cv["gain_db"] = round(self._dsp_cv_gain.get(), 2)
+        cv["auto_normalize"] = bool(self._dsp_cv_norm.get())
+
+        cf = dsp.setdefault("crossfeed", {})
+        cf["enabled"] = self._dsp_cf_enabled.get()
+        cf["fcut_hz"] = self._dsp_cf_fcut.get()
+        cf["feed_db"] = round(self._dsp_cf_feed.get(), 2)
+        cf["itd_ms"] = round(self._dsp_cf_itd.get(), 3)
+
+        al = dsp.setdefault("adaptive_loudness", {})
+        al["enabled"] = self._dsp_al_enabled.get()
+        al["ref_volume"] = round(self._dsp_al_ref.get(), 2)
+        al["max_bass_db"] = round(self._dsp_al_bass.get(), 2)
+        al["max_treble_db"] = round(self._dsp_al_treble.get(), 2)
+
+        sbr = dsp.setdefault("sbr", {})
+        sbr["enabled"] = bool(self._dsp_sbr_enabled.get())
+        sbr["mix"] = round(float(self._dsp_sbr_mix.get()), 3)
+        sbr["auto_detect"] = bool(self._dsp_sbr_auto.get())
+        sbr["manual_cutoff_hz"] = float(self._dsp_sbr_cutoff.get())
+
+        deq = dsp.setdefault("dynamic_eq", {})
+        deq["enabled"] = bool(self._dsp_deq_enabled.get())
+        deq["deess_freq_hz"] = float(self._dsp_deq_freq.get())
+        deq["deess_threshold_db"] = float(self._dsp_deq_thresh.get())
+        deq["deess_max_cut_db"] = round(float(self._dsp_deq_cut.get()), 2)
+        deq["bass_punch_db"] = round(float(self._dsp_deq_bass.get()), 2)
+        deq["deess_ratio_threshold_db"] = round(float(self._dsp_deq_ratio.get()), 2)
+
+        trn = dsp.setdefault("transient", {})
+        trn["enabled"] = bool(self._dsp_trn_enabled.get())
+        trn["attack_db"] = round(float(self._dsp_trn_attack.get()), 2)
+        trn["sustain_db"] = round(float(self._dsp_trn_sustain.get()), 2)
+
+        # 若用户开启了新模块而 chain 尚未包含，自动补齐到 loudness 之前
+        chain = dsp.get("chain")
+        if isinstance(chain, list):
+            for mod, enabled in (
+                ("sbr", sbr["enabled"]),
+                ("dynamic_eq", deq["enabled"]),
+                ("transient", trn["enabled"]),
+                ("multiband", mb["enabled"]),
+                ("convolver", cv["enabled"]),
+                ("crossfeed", cf["enabled"]),
+                ("adaptive_loudness", al["enabled"]),
+            ):
+                if enabled and mod not in chain:
+                    ins = chain.index("loudness") if "loudness" in chain else len(chain)
+                    chain.insert(ins, mod)
 
     # --- 播放与输出 Tab ---
     def _build_playout_tab(self, notebook: ttk.Notebook):
@@ -787,7 +1358,7 @@ class ConfigGUI:
         out = self.raw.get("output", {}) or {}
 
         # ---- 输出链路 ----
-        of = ttk.LabelFrame(frame, text="输出链路（Windows 共享模式，不影响其他应用播放）")
+        of = ttk.LabelFrame(frame, text="输出链路（默认共享模式，不影响其他应用播放）")
         of.pack(fill="x", padx=8, pady=4)
         ttk.Label(of, text="采样率策略:").grid(row=0, column=0, sticky="w", padx=4, pady=2)
         self._out_mode = tk.StringVar(value=out.get("samplerate_mode", "auto"))
@@ -809,6 +1380,33 @@ class ConfigGUI:
         ttk.Spinbox(of, from_=0, to=768000, increment=1000,
                     textvariable=self._out_rate, width=9).grid(
             row=2, column=1, sticky="w")
+        ttk.Label(of, text="输出设备 (空=系统默认):").grid(
+            row=3, column=0, sticky="w", padx=4, pady=2)
+        self._out_device = tk.StringVar(value=str(out.get("device", "") or ""))
+        ttk.Combobox(of, textvariable=self._out_device, width=40,
+                     values=self._list_output_devices()).grid(
+            row=3, column=1, columnspan=2, sticky="w")
+        self._out_exclusive = tk.BooleanVar(value=bool(out.get("exclusive", False)))
+        ttk.Checkbutton(
+            of, text="WASAPI 独占模式（绕过系统混音器；播放期间其他应用无声；"
+                     "失败自动回退共享）",
+            variable=self._out_exclusive).grid(
+            row=4, column=0, columnspan=3, sticky="w", padx=4, pady=2)
+        ttk.Button(of, text="测试独占", command=self._test_exclusive).grid(
+            row=5, column=0, sticky="w", padx=4, pady=2)
+        self._out_test_label = ttk.Label(of, text="（不出声；检测所选设备能否以独占打开）",
+                                         font=("", 8), wraplength=520, justify="left")
+        self._out_test_label.grid(row=5, column=1, columnspan=2, sticky="w", padx=4)
+        self._out_auto_switch = tk.BooleanVar(value=bool(out.get("auto_switch_device", True)))
+        ttk.Checkbutton(
+            of, text="自动切换输出设备（插拔耳机/蓝牙切换系统默认输出时无缝重连音频流）",
+            variable=self._out_auto_switch).grid(
+            row=6, column=0, columnspan=3, sticky="w", padx=4, pady=2)
+        self._out_profile_isolation = tk.BooleanVar(value=bool(out.get("profile_isolation", False)))
+        ttk.Checkbutton(
+            of, text="配置隔离（记忆不同输出设备的独立 EQ/AutoEq/DSP/音量 配置并自动切换）",
+            variable=self._out_profile_isolation).grid(
+            row=7, column=0, columnspan=3, sticky="w", padx=4, pady=2)
 
         # ---- 播放 ----
         pf = ttk.LabelFrame(frame, text="播放")
@@ -835,6 +1433,29 @@ class ConfigGUI:
                         variable=self._pb_chain_info).grid(
             row=3, column=0, columnspan=3, sticky="w", padx=4, pady=2)
 
+    def _test_exclusive(self):
+        """静音探测独占能否打开（播放中独占会占用设备，探测可能因此失败）"""
+        try:
+            from mp.player import probe_exclusive
+            ok, msg = probe_exclusive(self._out_device.get())
+        except Exception as e:
+            ok, msg = False, f"探测失败: {e}"
+        self._out_test_label.config(text=("✓ " if ok else "✗ ") + msg)
+
+    @staticmethod
+    def _list_output_devices() -> list:
+        """枚举 WASAPI 输出设备名（独占只能走 WASAPI；无 sounddevice 时返回空）"""
+        try:
+            import sounddevice as sd
+            devs = sd.query_devices()
+            for api in sd.query_hostapis():
+                if "WASAPI" in api["name"]:
+                    return [devs[i]["name"] for i in api["devices"]
+                            if devs[i]["max_output_channels"] > 0]
+        except Exception:
+            pass
+        return []
+
     def _on_balance_change(self, value):
         try:
             self._pb_balance_label.config(text=f"{float(value):+.2f}")
@@ -851,6 +1472,10 @@ class ConfigGUI:
         out["samplerate_mode"] = self._out_mode.get()
         out["resampler"] = self._out_resampler.get()
         out["device_rate"] = int(self._out_rate.get())
+        out["device"] = self._out_device.get().strip()
+        out["exclusive"] = bool(self._out_exclusive.get())
+        out["auto_switch_device"] = bool(self._out_auto_switch.get())
+        out["profile_isolation"] = bool(self._out_profile_isolation.get())
 
     # --- 音频目录 Tab ---
     def _build_dirs_tab(self, notebook: ttk.Notebook):

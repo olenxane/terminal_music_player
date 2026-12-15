@@ -17,12 +17,13 @@ def default_global() -> dict:
         "opacity": 1.0,
         "visibility_fade_ms": 400,
         "paused_opacity": 0.6,
+        "monitors": "primary",
     }
 
 
 class GlobalCfg:
     __slots__ = ("fps_cap", "surface_scale", "opacity",
-                 "visibility_fade_ms", "paused_opacity")
+                 "visibility_fade_ms", "paused_opacity", "monitors")
 
     def __init__(self, d: dict):
         try:
@@ -34,6 +35,23 @@ class GlobalCfg:
         self.opacity = float(d.get("opacity", 1.0) or 1.0)
         self.visibility_fade_ms = int(d.get("visibility_fade_ms", 400) or 400)
         self.paused_opacity = float(d.get("paused_opacity", 0.6) or 0.6)
+        # 目标显示器：None/"primary"=主屏；"all"=全部；"1"/"2"/int=指定编号；
+        # list[int]=多个。原样保留给 monitors.resolve_monitors 解析。
+        v = d.get("monitors", "primary")
+        if isinstance(v, bool):
+            v = "primary"
+        elif isinstance(v, (list, tuple)):
+            v = [int(x) for x in v
+                 if isinstance(x, (int, float)) and not isinstance(x, bool)]
+            if not v:
+                v = "primary"
+        elif isinstance(v, (int, float)):
+            v = int(v)
+        elif isinstance(v, str):
+            v = v.strip() or "primary"
+        else:
+            v = "primary"
+        self.monitors = v
 
 
 def _num(d: dict, k: str, default: float, lo: float, hi: float) -> float:

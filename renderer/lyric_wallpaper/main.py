@@ -23,6 +23,7 @@ from .desktop import Desktop
 from .render import Renderer
 from .scene import Scene
 from .audio import AudioState
+from .monitors import describe, enum_monitors, resolve_monitors, signature_of
 from .state import IpcMsg, PlayKind, PlayerState, parse_line
 from . import win32 as w
 
@@ -81,31 +82,83 @@ def main() -> int:
     return code
 
 
+class _MonitorView:
+    """一台显示器上的壁纸实例：win + renderer + scene + effect。
+
+    effect 持有内部状态（动画进度、视频解码器、缓存位图等），按屏独立；
+    所有屏共享同一份 PlayerState/AudioState，状态变更由主循环广播。
+    """
+
+    def __init__(self, mon, theme, desktop):
+        self.mon = mon
+        r = mon.rect
+        self.win = _window.LayeredWindow.create(
+            r.right - r.left, r.bottom - r.top, r.left, r.top)
+        pos = w.RECT(r.left, r.top, r.right, r.bottom)
+        desktop.attach(self.win.hwnd, pos)
+
+        self.renderer = Renderer()
+        w_px = r.right - r.left
+        h_px = r.bottom - r.top
+        self.renderer.resize(w_px, h_px, theme.global_.surface_scale)
+        self.renderer.spectrum_bar = theme.spectrum_bar
+
+        self.scene = Scene()
+        self.effect = effects.create_effect(theme.effect_id)
+        self.effect.configure(theme.effect_params())
+        self.effect.resize(self.scene, float(w_px), float(h_px))
+
+    def close(self):
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+        # ffmpeg 子进程退出、缓存位图等由 effect 的 __del__/释放逻辑兜底
+        self.effect = None
+        self.renderer = None
+        self.scene = None
+
+    def valid(self) -> bool:
+        return self.win.valid()
+
+
 def _run() -> int:
     theme = ThemeFile(ThemeFile.default_path())
-    effect = effects.create_effect(theme.effect_id)
-    effect.configure(theme.effect_params())
-
-    sw = w.user32.GetSystemMetrics(w.SM_CXSCREEN)
-    sh = w.user32.GetSystemMetrics(w.SM_CYSCREEN)
 
     desktop = Desktop.setup()
     if desktop is None:
         print("[desktop] WorkerW 探测失败", file=sys.stderr)
         return 2
-    try:
-        win = _window.LayeredWindow.create(sw, sh)
-    except OSError as e:
-        print(f"[window] 创建失败: {e}", file=sys.stderr)
-        return 3
-    pos = w.RECT(0, 0, sw, sh)
-    desktop.attach(win.hwnd, pos)
+
+    # 初始目标显示器集合
+    all_mons = enum_monitors()
+    targets = resolve_monitors(theme.global_.monitors, all_mons)
+    if not targets:
+        print("[monitors] 未检测到任何显示器", file=sys.stderr)
+        return 4
+
+    # 每台目标显示器一个 view；mon.index 作为 key
+    views: dict[int, _MonitorView] = {}
+    for mon in targets:
+        try:
+            views[mon.index] = _MonitorView(mon, theme, desktop)
+        except OSError as e:
+            print(f"[monitors] 显示器{mon.index} 创建失败: {e}",
+                  file=sys.stderr)
+    if not views:
+        print("[monitors] 没有可用的渲染窗", file=sys.stderr)
+        return 5
+
+    # 当前生效的显示器签名：用于检测插拔/分辨率/配置变化
+    cur_sig = signature_of(targets)
+    cur_monitors_cfg = repr(theme.global_.monitors)
+
     # DWM 采纳窗口期（实测 Win11）：新挂上的 progman/WorkerW 子窗需
     # ~1–2s 的 ≥15fps 持续提交才被纳入桌面合成，采纳后停画也保持可见。
     # 因此 attach/remount 后强制 15fps 暖机重画 ~2s。
     _WARMUP_SECONDS = 2.0
-    _WARMUP_FPS = 15.0
     warmup_until = time.monotonic() + _WARMUP_SECONDS
+
     tray = None
     if "--tray" in sys.argv:
         # 独立托盘为可选旧行为；默认由主程序托盘统一管理
@@ -116,14 +169,9 @@ def _run() -> int:
 
     settings_panel = settings.Panel()
 
-    renderer = Renderer()
-    renderer.resize(sw, sh, theme.global_.surface_scale)
-    renderer.spectrum_bar = theme.spectrum_bar
-
     audio = AudioState()
-    scene = Scene()
-    scene.audio = audio
-    effect.resize(scene, float(sw), float(sh))
+    for v in views.values():
+        v.scene.audio = audio
 
     msg_q: queue.Queue[str] = queue.Queue()
     wake = ipc.WakeEvent()
@@ -132,7 +180,9 @@ def _run() -> int:
     player = PlayerState()
     visibility = 0.0
     # keeps_visible 动效（视频壁纸）不随音乐状态淡出
-    vis_target = 1.0 if getattr(effect, "keeps_visible", False) else 0.0
+    any_keeps_visible = any(
+        getattr(v.effect, "keeps_visible", False) for v in views.values())
+    vis_target = 1.0 if any_keeps_visible else 0.0
     vis_fade_ms = max(1, theme.global_.visibility_fade_ms)
 
     last_frame = time.monotonic()
@@ -141,7 +191,8 @@ def _run() -> int:
     dirty = True
     parent_check = time.monotonic()
 
-    print(f"[init] {sw}x{sh} scale={theme.global_.surface_scale} "
+    print(f"[init] monitors={describe(targets)} "
+          f"scale={theme.global_.surface_scale} "
           f"effect={theme.effect_id} port={ipc.DEFAULT_PORT} "
           f"raised={desktop.raised}", flush=True)
 
@@ -150,11 +201,53 @@ def _run() -> int:
     # 按截止时间排帧：渲染耗时计入帧间隔，IPC 唤醒也不能突破上限
     next_frame = time.monotonic()
 
+    def _for_each_effect(fn):
+        """对所有屏的 effect 广播一个动作（lambda effect, scene）。"""
+        for v in views.values():
+            if v.effect is not None:
+                try:
+                    fn(v.effect, v.scene)
+                except Exception as e:
+                    print(f"[effect#{v.mon.index}] {e}", file=sys.stderr)
+
+    def _rebuild_views():
+        """按当前 theme.global_.monitors 重建目标显示器集合。"""
+        nonlocal cur_sig, cur_monitors_cfg, dirty, warmup_until
+        nonlocal any_keeps_visible, vis_target
+        new_all = enum_monitors()
+        new_targets = resolve_monitors(theme.global_.monitors, new_all)
+        for v in views.values():
+            v.close()
+        views.clear()
+        for mon in new_targets:
+            try:
+                views[mon.index] = _MonitorView(mon, theme, desktop)
+                views[mon.index].scene.audio = audio
+            except OSError as e:
+                print(f"[monitors] 显示器{mon.index} 创建失败: {e}",
+                      file=sys.stderr)
+        cur_sig = signature_of(new_targets)
+        cur_monitors_cfg = repr(theme.global_.monitors)
+        any_keeps_visible = any(
+            getattr(v.effect, "keeps_visible", False)
+            for v in views.values())
+        if any_keeps_visible:
+            vis_target = 1.0
+        # 重建后需要把当前播放状态推给新 effect
+        if player.track is not None:
+            cover = player.cover or _cover.default_bytes()
+            _for_each_effect(
+                lambda eff, sc: eff.on_track(sc, player.track,
+                                             player.lyrics, cover))
+        print(f"[monitors] 目标集重建: {describe(new_targets)}", flush=True)
+        dirty = True
+        warmup_until = time.monotonic() + _WARMUP_SECONDS
+
     while True:
         # 1) 抽干 Win32 消息
         while w.user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, w.PM_REMOVE):
             if msg.message == w.WM_QUIT:
-                _shutdown(win, tray, desktop)
+                _shutdown(list(views.values()), tray, desktop)
                 return 0
             if msg.message == settings.WM_OPEN_SETTINGS:
                 settings_panel.open(theme)
@@ -182,7 +275,9 @@ def _run() -> int:
                       f"changed={changed}", flush=True)
                 if changed:
                     cover = m.cover or _cover.default_bytes()
-                    effect.on_track(scene, m.track, m.lyrics, cover)
+                    _for_each_effect(
+                        lambda eff, sc, c=cover, mm=m:
+                        eff.on_track(sc, mm.track, mm.lyrics, c))
                     vis_target = 1.0
                     dirty = True
             elif m.type == "pos":
@@ -197,16 +292,16 @@ def _run() -> int:
                 player.apply(m)
             elif m.type == "stop":
                 player.apply(m)
-                effect.on_disconnect(scene)
-                if not getattr(effect, "keeps_visible", False):
+                _for_each_effect(lambda eff, sc: eff.on_disconnect(sc))
+                if not any_keeps_visible:
                     vis_target = 0.0
                 dirty = True
 
         # 3) 心跳超时 → 淡出
         if player.heartbeat_expired():
             player.mark_dead()
-            effect.on_disconnect(scene)
-            if not getattr(effect, "keeps_visible", False):
+            _for_each_effect(lambda eff, sc: eff.on_disconnect(sc))
+            if not any_keeps_visible:
                 vis_target = 0.0
             dirty = True
         # 重连成功 → 淡入
@@ -216,59 +311,93 @@ def _run() -> int:
         # 4) 主题热重载
         if theme.poll_reload():
             params = theme.effect_params()
-            if theme.effect_id != effect.id():
-                new_eff = effects.create_effect(theme.effect_id)
-                try:
-                    new_eff.configure(params)
-                except Exception:
-                    pass
-                scene.clear()
-                new_eff.resize(scene, float(sw), float(sh))
-                if player.track is not None:
-                    cover = player.cover or _cover.default_bytes()
-                    new_eff.on_track(scene, player.track, player.lyrics, cover)
-                effect = new_eff
-                # 切动效时按新动效的可见性语义重置（视频壁纸独立于音乐）
-                if getattr(effect, "keeps_visible", False):
+            cur_effect_id = next(
+                (v.effect.id() for v in views.values() if v.effect), "")
+            if theme.effect_id != cur_effect_id:
+                # 换动效：清 scene、换新 effect、重放当前曲目
+                for v in views.values():
+                    if v.effect is None:
+                        continue
+                    new_eff = effects.create_effect(theme.effect_id)
+                    try:
+                        new_eff.configure(params)
+                    except Exception:
+                        pass
+                    v.scene.clear()
+                    mon = v.mon
+                    w_px = mon.rect.right - mon.rect.left
+                    h_px = mon.rect.bottom - mon.rect.top
+                    new_eff.resize(v.scene, float(w_px), float(h_px))
+                    if player.track is not None:
+                        cover = player.cover or _cover.default_bytes()
+                        new_eff.on_track(v.scene, player.track,
+                                         player.lyrics, cover)
+                    v.effect = new_eff
+                any_keeps_visible = any(
+                    getattr(v.effect, "keeps_visible", False)
+                    for v in views.values())
+                if any_keeps_visible:
                     vis_target = 1.0
                 elif player.track is None:
                     vis_target = 0.0
             else:
-                effect.configure(params)
-                effect.resize(scene, float(sw), float(sh))
-            renderer.resize(sw, sh, theme.global_.surface_scale)
-            renderer.spectrum_bar = theme.spectrum_bar
+                _for_each_effect(lambda eff, sc: eff.configure(params))
+                for v in views.values():
+                    if v.effect is None:
+                        continue
+                    mon = v.mon
+                    w_px = mon.rect.right - mon.rect.left
+                    h_px = mon.rect.bottom - mon.rect.top
+                    v.effect.resize(v.scene, float(w_px), float(h_px))
+            for v in views.values():
+                if v.renderer is not None:
+                    mon = v.mon
+                    w_px = mon.rect.right - mon.rect.left
+                    h_px = mon.rect.bottom - mon.rect.top
+                    v.renderer.resize(w_px, h_px,
+                                      theme.global_.surface_scale)
+                    v.renderer.spectrum_bar = theme.spectrum_bar
+            # monitors 配置变化 → 重建目标显示器集
+            if repr(theme.global_.monitors) != cur_monitors_cfg:
+                print(f"[monitors] 配置变化 {cur_monitors_cfg} → "
+                      f"{repr(theme.global_.monitors)}", flush=True)
+                _rebuild_views()
             dirty = True
 
         # 5) WorkerW 存活校验（每 2s；hook 标志位即时消费）
         if (time.monotonic() - parent_check > 2.0 or
                 Desktop.take_remount_flag()):
             parent_check = time.monotonic()
-            nsw = w.user32.GetSystemMetrics(w.SM_CXSCREEN)
-            nsh = w.user32.GetSystemMetrics(w.SM_CYSCREEN)
-            if (nsw, nsh) != (sw, sh) and nsw > 0 and nsh > 0:
-                print(f"[desktop] 分辨率变化 {sw}x{sh} → {nsw}x{nsh}", flush=True)
-                sw, sh = nsw, nsh
-                pos = w.RECT(0, 0, sw, sh)
-                desktop.attach(win.hwnd, pos)
-                renderer.resize(sw, sh, theme.global_.surface_scale)
-                effect.resize(scene, float(sw), float(sh))
-                dirty = True
-                warmup_until = time.monotonic() + _WARMUP_SECONDS
-            if not desktop.parent_alive() or not win.valid():
+            # 显示器集合/布局/分辨率变化 → 重建目标集
+            new_all = enum_monitors()
+            new_targets = resolve_monitors(theme.global_.monitors, new_all)
+            new_sig = signature_of(new_targets)
+            if new_sig != cur_sig:
+                print(f"[monitors] 显示器集合/布局变化: "
+                      f"{describe(new_targets)}", flush=True)
+                _rebuild_views()
+            elif not desktop.parent_alive() or any(
+                    not v.valid() for v in views.values()):
                 print("[desktop] 父窗口已销毁，重新挂载", flush=True)
                 d2 = Desktop.setup()
                 if d2 is not None:
                     desktop.close()
                     desktop = d2
-                    try:
-                        win.destroy()
-                        win = _window.LayeredWindow.create(sw, sh)
-                        desktop.attach(win.hwnd, pos)
-                        dirty = True
-                        warmup_until = time.monotonic() + _WARMUP_SECONDS
-                    except OSError as e:
-                        print(f"[window] 重建失败: {e}", file=sys.stderr)
+                    for mon_idx, v in list(views.items()):
+                        try:
+                            v.win.destroy()
+                            mon = v.mon
+                            r = mon.rect
+                            v.win = _window.LayeredWindow.create(
+                                r.right - r.left, r.bottom - r.top,
+                                r.left, r.top)
+                            pos = w.RECT(r.left, r.top, r.right, r.bottom)
+                            desktop.attach(v.win.hwnd, pos)
+                        except OSError as e:
+                            print(f"[window#{mon_idx}] 重建失败: {e}",
+                                  file=sys.stderr)
+                    dirty = True
+                    warmup_until = time.monotonic() + _WARMUP_SECONDS
 
         # 6) 推进外推 + 驱动效果
         now = time.monotonic()
@@ -277,15 +406,17 @@ def _run() -> int:
 
         player.tick_line()
         pos_ms = player.pos_ms()
-        effect.on_pos(scene, pos_ms)
+        _for_each_effect(lambda eff, sc: eff.on_pos(sc, pos_ms))
         if player.line_index != last_line:
             last_line = player.line_index
-            effect.on_line(scene, last_line, pos_ms)
+            _for_each_effect(
+                lambda eff, sc: eff.on_line(sc, last_line, pos_ms))
             dirty = True
         if player.kind != last_kind:
             last_kind = player.kind
-            effect.on_pause(scene, player.kind == PlayKind.Paused)
-            if getattr(effect, "keeps_visible", False):
+            paused = player.kind == PlayKind.Paused
+            _for_each_effect(lambda eff, sc: eff.on_pause(sc, paused))
+            if any_keeps_visible:
                 vis_target = 1.0
             else:
                 vis_target = 0.0 if player.kind == PlayKind.Stopped else 1.0
@@ -293,11 +424,14 @@ def _run() -> int:
         audio_on = audio.active()
         if audio_on:
             audio.tick(dt_ms)
-        effect.tick(scene, dt_ms)
-        scene.tick(dt_ms)
+        for v in views.values():
+            if v.effect is not None:
+                v.effect.tick(v.scene, dt_ms)
+            v.scene.tick(dt_ms)
         # 有频谱可视化时音频活跃即逐帧重画；仅歌词动效不受影响
-        if audio_on and (theme.spectrum_bar.enabled or
-                         getattr(effect, "uses_audio", False)):
+        if audio_on and (theme.spectrum_bar.enabled or any(
+                getattr(v.effect, "uses_audio", False)
+                for v in views.values())):
             dirty = True
 
         # visibility 缓动
@@ -311,15 +445,19 @@ def _run() -> int:
         interval = 1.0 / theme.global_.fps_cap
         now = time.monotonic()
         in_warmup = now < warmup_until
-        need_render = (dirty or scene.animating() or in_warmup or
+        any_animating = any(v.scene.animating() for v in views.values())
+        need_render = (dirty or any_animating or in_warmup or
                        abs(visibility - vis_target) > 0.001)
         frame_due = now >= next_frame
         if need_render and frame_due:
-            if visibility > 0.001 or in_warmup:
-                renderer.render_and_present(
-                    win.hwnd, scene, visibility * theme.global_.opacity)
-            elif dirty:
-                renderer.render_and_present(win.hwnd, scene, 0.0)
+            alpha = visibility * theme.global_.opacity
+            for v in views.values():
+                if v.renderer is None:
+                    continue
+                if visibility > 0.001 or in_warmup:
+                    v.renderer.render_and_present(v.win.hwnd, v.scene, alpha)
+                elif dirty:
+                    v.renderer.render_and_present(v.win.hwnd, v.scene, 0.0)
             dirty = False
             next_frame += interval
             # 落后超过一帧时不补帧，从当前时刻重新排
@@ -327,7 +465,7 @@ def _run() -> int:
                 next_frame = now + interval
 
         # 8) 等下一帧 / 消息 / IPC 事件
-        if need_render or scene.animating():
+        if need_render or any_animating:
             timeout_ms = max(0, math.ceil(
                 (next_frame - time.monotonic()) * 1000.0))
         else:
@@ -336,8 +474,8 @@ def _run() -> int:
             1, harr, timeout_ms, w.QS_ALLINPUT, w.MWMO_INPUTAVAILABLE)
 
 
-def _shutdown(win, tray, desktop):
-    """托盘退出时的清理。"""
+def _shutdown(views, tray, desktop):
+    """托盘退出时的清理。views 为 _MonitorView 列表（可能为空）。"""
     try:
         if tray is not None:
             tray.close()
@@ -347,10 +485,11 @@ def _shutdown(win, tray, desktop):
         desktop.close()
     except Exception:
         pass
-    try:
-        win.destroy()
-    except Exception:
-        pass
+    for v in views or []:
+        try:
+            v.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

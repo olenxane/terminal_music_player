@@ -216,6 +216,17 @@ WNDPROC = ctypes.WINFUNCTYPE(wt.LPARAM, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 WINEVENTPROC = ctypes.WINFUNCTYPE(None, wt.HANDLE, wt.DWORD, wt.HWND,
                                   wt.LONG, wt.LONG, wt.DWORD, wt.DWORD)
+MONITORENUMPROC = ctypes.WINFUNCTYPE(
+    wt.BOOL, wt.HANDLE, wt.HDC, ctypes.POINTER(RECT), wt.LPARAM)
+
+
+class MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", RECT),
+                ("rcWork", RECT), ("dwFlags", wt.DWORD),
+                ("szDevice", wt.WCHAR * 32)]
+
+
+MONITORINFOF_PRIMARY = 1
 
 
 class WNDCLASSW(ctypes.Structure):
@@ -345,6 +356,11 @@ user32.GetDpiForSystem.argtypes = []
 user32.GetDpiForSystem.restype = wt.UINT
 user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
+user32.EnumDisplayMonitors.argtypes = [wt.HDC, ctypes.c_void_p,
+                                        MONITORENUMPROC, wt.LPARAM]
+user32.EnumDisplayMonitors.restype = wt.BOOL
+user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(MONITORINFOEXW)]
+user32.GetMonitorInfoW.restype = wt.BOOL
 
 kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wt.HMODULE
